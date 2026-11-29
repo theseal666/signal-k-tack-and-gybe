@@ -1,5 +1,6 @@
 const fs = require('fs');
 const path = require('path');
+const { createLossIntegrator, classifyLoss } = require('./lib/loss');
 
 module.exports = function (app) {
   const plugin = {};
@@ -43,9 +44,10 @@ module.exports = function (app) {
   let maxOverturnTWA = 0;
   let timeInDeadZone = 0;
 
-  let actualDistanceMeters = 0; let theoreticalDistanceMeters = 0;
+  // Distance and loss integrals live in lib/loss.js — see the comment there
+  // for why the reported loss is the signed deficit and not the rectified sum.
+  const loss = createLossIntegrator();
   let actualVmgDistanceMeters = 0; let theoreticalVmgDistanceMeters = 0;
-  let metersLostAccum = 0;
 
   // Live inputs — m/s or radians as per SignalK spec
   let currentSTW = 0;
@@ -59,10 +61,29 @@ module.exports = function (app) {
   let lastAnalysisTime = monoNow();
   let lastDataTimestamp = 0;
 
+  // Bumped when a stored metersLost stops meaning what it used to. Version 2
+  // is the signed deficit integral; version 1 and earlier reported the
+  // rectified sum, which is biased high by instrument noise (lib/loss.js).
+  // Mixing the two would show the crew a steady improvement that is entirely
+  // an artefact of the change, which is the one thing a "are we getting
+  // better" leaderboard must not do — so an older file is set aside rather
+  // than merged or silently reused.
+  const DATABASE_SCHEMA_VERSION = 2;
+
+  function defaultCategory() {
+    return {
+      count: 0,
+      excluded: 0,
+      averages: { metersLost: 0, recoveryDurationSec: 0, minStwKnots: 0 },
+      topTen: []
+    };
+  }
+
   function defaultDatabase() {
     return {
-      tacks: { count: 0, averages: { metersLost: 0, recoveryDurationSec: 0, minStwKnots: 0 }, topTen: [] },
-      gybes: { count: 0, averages: { metersLost: 0, recoveryDurationSec: 0, minStwKnots: 0 }, topTen: [] }
+      schemaVersion: DATABASE_SCHEMA_VERSION,
+      tacks: defaultCategory(),
+      gybes: defaultCategory()
     };
   }
   let performanceDatabase = defaultDatabase();
@@ -88,15 +109,42 @@ module.exports = function (app) {
     try {
       if (historyFilePath && fs.existsSync(historyFilePath)) {
         const loaded = JSON.parse(fs.readFileSync(historyFilePath, 'utf8'));
-        // Migrate old format (had totalTacksLogged/topTenBests) — can't split, start fresh
-        if (loaded && loaded.tacks && loaded.gybes) {
+        const usable = loaded && loaded.tacks && loaded.gybes;
+        const sameSchema = usable && loaded.schemaVersion === DATABASE_SCHEMA_VERSION;
+
+        if (sameSchema) {
           performanceDatabase = loaded;
+          if (!performanceDatabase.tacks.excluded) performanceDatabase.tacks.excluded = 0;
+          if (!performanceDatabase.gybes.excluded) performanceDatabase.gybes.excluded = 0;
         } else {
-          app.debug('Old database format detected — starting fresh with split tack/gybe schema');
+          // Keep the old numbers — they are real manoeuvres, just measured
+          // with the biased estimator — but out of the way, so nothing
+          // compares them against the new ones.
+          const archived = archiveHistoryDatabase();
+          app.debug(
+            usable
+              ? `metres lost is now the unbiased integral, so the old leaderboard is not comparable. Previous history ${archived ? 'moved to ' + path.basename(archived) : 'left in place'}; starting fresh.`
+              : `Old database format detected. Previous history ${archived ? 'moved to ' + path.basename(archived) : 'left in place'}; starting fresh with the split tack/gybe schema.`
+          );
         }
       }
     } catch (e) {
       app.error('Failed to parse history database: ' + e.message);
+    }
+  }
+
+  // Rename the existing history out of the way and return where it went, so a
+  // schema change never silently destroys a season of manoeuvres.
+  function archiveHistoryDatabase() {
+    try {
+      if (!historyFilePath || !fs.existsSync(historyFilePath)) return null;
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const target = historyFilePath.replace(/\.json$/, '') + `.archived-${stamp}.json`;
+      fs.renameSync(historyFilePath, target);
+      return target;
+    } catch (e) {
+      app.error('Failed to archive the old history database: ' + e.message);
+      return null;
     }
   }
 
@@ -120,6 +168,22 @@ module.exports = function (app) {
   function logManeuver(summary) {
     const db = performanceDatabase;
     const cat = summary.type === 'Gybe' ? db.gybes : db.tacks;
+
+    // A manoeuvre measured against an unrepresentative baseline is still
+    // published — the crew saw it happen — but it does not enter the averages
+    // or the leaderboard, where a negative cost would take first place for
+    // having found more wind rather than for being well sailed.
+    if (!summary.comparable) {
+      cat.excluded = (cat.excluded || 0) + 1;
+      saveHistoryDatabase();
+      emitDelta('performance.maneuver.lastSummary', summary);
+      emitDelta('performance.maneuver.database', db);
+      app.setPluginStatus(
+        `${db.tacks.count} tacks, ${db.gybes.count} gybes — last: ${summary.type} not comparable (${summary.excludedReason})`
+      );
+      return;
+    }
+
     cat.count++;
     const n = cat.count;
     if (n === 1) {
@@ -299,8 +363,7 @@ module.exports = function (app) {
     }
     maxOverturnTWA = 0;
     timeInDeadZone = 0;
-    metersLostAccum = 0;
-    actualDistanceMeters = 0; theoreticalDistanceMeters = 0;
+    loss.reset();
     actualVmgDistanceMeters = 0; theoreticalVmgDistanceMeters = 0;
   }
 
@@ -391,14 +454,10 @@ module.exports = function (app) {
 
       if (Math.abs(twaDeg) < 20) timeInDeadZone += dt;
 
-      actualDistanceMeters += currentSTW * dt;
-      theoreticalDistanceMeters += knotsToMS(snapshotEntrySTW) * dt;
+      loss.add(knotsToMS(snapshotEntrySTW), currentSTW, dt);
       actualVmgDistanceMeters += liveVmgMS * dt;
       theoreticalVmgDistanceMeters +=
         knotsToMS(snapshotEntryVMG) * Math.cos(snapshotEntryTWA * Math.PI / 180.0) * dt;
-
-      const speedDeficitMS = Math.max(0, knotsToMS(snapshotEntrySTW) - currentSTW);
-      metersLostAccum += speedDeficitMS * dt;
 
       // InTurn → Recovery: boat has passed the apex and sails are filling.
       // Gate of 500 ms prevents a false transition at the exact sign-crossing tick
@@ -420,9 +479,8 @@ module.exports = function (app) {
           ? cfg.downwindTargetKnots
           : cfg.upwindTargetKnots;
         if (stwKnots >= targetKnots * cfg.recoveryMultiplier) {
-          const metersLost = Number(
-            Math.max(metersLostAccum, theoreticalDistanceMeters - actualDistanceMeters).toFixed(1)
-          );
+          const metersLost = Number(loss.metersLost.toFixed(1));
+          const verdict = classifyLoss(metersLost);
           // Backstop. A manoeuvre lasting more than MAX_MANOEUVRE_SEC is not a
           // manoeuvre; publishing it poisons the averages and the leaderboard.
           const durationSec = Number(((now - startTime) / 1000.0).toFixed(1));
@@ -436,13 +494,16 @@ module.exports = function (app) {
             type: maneuverType,
             timestamp: new Date().toISOString(),
             metersLost,
+            metersLostRectified: Number(loss.metersLostRectified.toFixed(1)),
+            comparable: verdict.comparable,
+            excludedReason: verdict.reason,
             recoveryDurationSec: durationSec,
             minStwKnots: Number(minSTW.toFixed(2)),
             maxStwKnots: Number(maxSTW.toFixed(2)),
             maxOverturnTWA: Number(maxOverturnTWA.toFixed(1)),
             timeInDeadZoneSec: Number(timeInDeadZone.toFixed(2)),
-            actualDistanceMeters: Number(actualDistanceMeters.toFixed(2)),
-            theoreticalDistanceMeters: Number(theoreticalDistanceMeters.toFixed(2)),
+            actualDistanceMeters: Number(loss.actualDistanceMeters.toFixed(2)),
+            theoreticalDistanceMeters: Number(loss.theoreticalDistanceMeters.toFixed(2)),
             actualVmgDistanceMeters: Number(actualVmgDistanceMeters.toFixed(2)),
             theoreticalVmgDistanceMeters: Number(theoreticalVmgDistanceMeters.toFixed(2))
           });
@@ -467,7 +528,10 @@ module.exports = function (app) {
       cogDeg: cogDeg !== null ? Number(cogDeg.toFixed(1)) : null,
       tack,
       vmgKnots: Number(vmgKnots.toFixed(3)),
-      metersLostAccum: Number(metersLostAccum.toFixed(2))
+      // Same key the dashboard has always read, now carrying the unbiased
+      // integral; the rectified sum rides alongside so the two stay visible.
+      metersLostAccum: Number(loss.metersLost.toFixed(2)),
+      metersLostRectifiedAccum: Number(loss.metersLostRectified.toFixed(2))
     });
   }
 
