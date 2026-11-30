@@ -1,0 +1,30 @@
+{
+ "source": "Karukera, QuestDB archive, 2026-10-03",
+ "note": "Three manoeuvres cut from the boat's own log, each with 90 s of settled sailing before and 200 s after, spliced with 600 s gaps. The reference times and course changes come from the GNSS course over ground, which is independent of both the compass and the wind instrument the detector runs on.",
+ "manoeuvres": [
+  {
+   "kind": "Tack",
+   "startSec": 89.9,
+   "endSec": 100.9,
+   "netCourseDeg": -86.3,
+   "twaBeforeDeg": 37.1,
+   "stwBeforeKn": 6.15
+  },
+  {
+   "kind": "Gybe",
+   "startSec": 990.3,
+   "endSec": 1009.3,
+   "netCourseDeg": -62.1,
+   "twaBeforeDeg": 153.3,
+   "stwBeforeKn": 9.2
+  },
+  {
+   "kind": "Gybe",
+   "startSec": 1899.1,
+   "endSec": 1928.1,
+   "netCourseDeg": -70.1,
+   "twaBeforeDeg": 142.6,
+   "stwBeforeKn": 10.0
+  }
+ ]
+}
