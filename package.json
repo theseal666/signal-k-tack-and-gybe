@@ -1,6 +1,6 @@
 {
   "name": "signalk-tack-and-gybe",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Detects and measures tacks and gybes \u2014 metres lost, recovery time, and a persistent Top-10 leaderboard.",
   "main": "index.js",
   "files": [

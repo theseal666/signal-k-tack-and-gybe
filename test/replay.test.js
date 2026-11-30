@@ -242,3 +242,33 @@ describe('what the plugin says it can do', () => {
     assert.isNull(c.frame(20000));
   });
 });
+
+describe('what the plugin calls its own state', () => {
+  const { createCapability } = require('../lib/capability.js');
+  const describe_ = (...paths) => {
+    const c = createCapability();
+    for (const p of paths) c.saw(p, 1000, true);
+    return c.snapshot(1100).describe;
+  };
+
+  it('says there is nothing rather than naming one missing thing', () => {
+    // A boat with nothing connected used to describe itself as "no wind",
+    // which is true and useless.
+    assert.strictEqual(describe_(), 'no instruments');
+  });
+
+  it('names what it has', () => {
+    assert.strictEqual(
+      describe_('navigation.courseOverGroundTrue', 'navigation.speedOverGround'),
+      'over the ground, no wind');
+    assert.strictEqual(
+      describe_('navigation.courseOverGroundTrue', 'navigation.speedOverGround',
+                'navigation.speedThroughWater', 'environment.wind.angleTrueWater',
+                'steering.rudderAngle'),
+      'through the water, wind, rudder');
+  });
+
+  it('does not claim a frame it has no speed for', () => {
+    assert.strictEqual(describe_('navigation.courseOverGroundTrue'), 'course but no speed');
+  });
+});
