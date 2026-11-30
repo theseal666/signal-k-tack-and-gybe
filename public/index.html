@@ -130,6 +130,7 @@
   <h1>Tack &amp; gybe</h1>
   <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
     <div id="state" class="badge state-Straight">Straight</div>
+    <div id="mode" class="pill">waiting for instruments</div>
     <div id="health" class="pill">instruments: waiting</div>
     <div id="conn" class="pill bad">disconnected</div>
   </div>
@@ -144,15 +145,15 @@
     </div>
     <div id="liveBlock">
     <h2>Live</h2>
-    <div class="row"><span>Speed through water</span><span class="v" id="vStw" style="color:var(--stw)">—</span></div>
-    <div class="row"><span>VMG</span><span class="v" id="vVmg" style="color:var(--vmg)">—</span></div>
-    <div class="row"><span>Speed over ground</span><span class="v" id="vSog">—</span></div>
-    <div class="row"><span>True wind angle</span><span class="v" id="vTwa" style="color:var(--twa)">—</span></div>
-    <div class="row"><span>Apparent wind angle</span><span class="v" id="vAwa">—</span></div>
-    <div class="row"><span>Rudder</span><span class="v" id="vRudder" style="color:var(--rudder)">—</span></div>
+    <div class="row"><span id="lblSpeed">Speed through water</span><span class="v" id="vStw" style="color:var(--stw)">—</span></div>
+    <div class="row" id="rowVmg"><span>VMG</span><span class="v" id="vVmg" style="color:var(--vmg)">—</span></div>
+    <div class="row" id="rowSog"><span>Speed over ground</span><span class="v" id="vSog">—</span></div>
+    <div class="row" id="rowTwa"><span>True wind angle</span><span class="v" id="vTwa" style="color:var(--twa)">—</span></div>
+    <div class="row" id="rowAwa"><span>Apparent wind angle</span><span class="v" id="vAwa">—</span></div>
+    <div class="row" id="rowRudder"><span>Rudder</span><span class="v" id="vRudder" style="color:var(--rudder)">—</span></div>
     <div class="row"><span>Course over ground</span><span class="v" id="vCog" style="color:var(--cog)">—</span></div>
     <div class="row"><span>Turned, last 14 s</span><span class="v" id="vTurn">—</span></div>
-    <div class="row"><span>Tack</span><span class="v" id="vTack">—</span></div>
+    <div class="row" id="rowTack"><span>Tack</span><span class="v" id="vTack">—</span></div>
     <div class="row"><span>Lost so far</span><span class="v" id="vLost" style="color:var(--bad)">—</span></div>
     </div>
   </div>
@@ -174,12 +175,15 @@
     <div id="exclBanner" class="banner excluded"></div>
     <div class="box">
       <div class="row"><span>Type</span><span class="v" id="cType">—</span></div>
+      <div class="row" id="rowNamed"><span>Named by</span><span class="v" id="cNamed" style="font-weight:500">—</span></div>
       <div class="row"><span>Metres lost</span><span class="v" id="cLost" style="color:var(--bad)">—</span></div>
       <div class="row"><span>Same, rectified <span class="note">(the old, biased figure)</span></span><span class="v" id="cLostRect" style="color:var(--dimmer)">—</span></div>
       <div class="row"><span>Recovery</span><span class="v" id="cRec">—</span></div>
-      <div class="row"><span>Speed min / max</span><span class="v" id="cStw">—</span></div>
-      <div class="row"><span>Helm overturn</span><span class="v" id="cOver" style="color:var(--warn)">—</span></div>
-      <div class="row"><span>Through the dead zone</span><span class="v" id="cDead">—</span></div>
+      <div class="row"><span>Speed in / low / out</span><span class="v" id="cStw">—</span></div>
+      <div class="row" id="rowOver"><span>Helm overturn</span><span class="v" id="cOver" style="color:var(--warn)">—</span></div>
+      <div class="row" id="rowDead"><span>Through the dead zone</span><span class="v" id="cDead">—</span></div>
+      <div class="row"><span>Course change</span><span class="v" id="cCourse">—</span></div>
+      <div class="row"><span>Measured</span><span class="v" id="cFrame" style="font-weight:500">—</span></div>
       <div class="row"><span>Sailed / should have sailed</span><span class="v" id="cDist">—</span></div>
     </div>
 
@@ -192,6 +196,7 @@
         <div class="row"><span>Mean lost</span><span class="v" id="tLost" style="color:var(--bad)">—</span></div>
         <div class="row"><span>Mean recovery</span><span class="v" id="tRec">—</span></div>
         <div class="row"><span>Mean low speed</span><span class="v" id="tDrop">—</span></div>
+        <div class="row" id="rowTurnsT"><span>Unnamed turns</span><span class="v" id="tTurns" style="color:var(--dimmer)">0</span></div>
       </div>
       <div class="box">
         <div style="color:var(--rudder); font-weight:700; font-size:0.85rem; margin-bottom:4px;">Gybes</div>
@@ -200,6 +205,7 @@
         <div class="row"><span>Mean lost</span><span class="v" id="gLost" style="color:var(--bad)">—</span></div>
         <div class="row"><span>Mean recovery</span><span class="v" id="gRec">—</span></div>
         <div class="row"><span>Mean low speed</span><span class="v" id="gDrop">—</span></div>
+        <div class="row" id="rowTurnsG"><span>Unnamed turns</span><span class="v" id="gTurns" style="color:var(--dimmer)">0</span></div>
       </div>
     </div>
 
@@ -296,6 +302,7 @@ function fitCanvas(c) {
 
 function drawStrip() {
   const { dpr, w, h } = fitCanvas(strip);
+  if (w < 40 || h < 40) return;
   sctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   sctx.clearRect(0, 0, w, h);
 
@@ -421,9 +428,12 @@ function drawVessel(awaDeg) {
   // angle in one code path and the apparent wind angle in another, so
   // whichever delta arrived last decided what it meant.
   const { dpr, w, h } = fitCanvas(vessel);
+  const cx = w / 2, cy = h / 2, r = Math.min(cx, cy) - 8;
+  // The block is hidden on a boat with no wind instrument, which gives the
+  // canvas a zero-sized layout box and a negative radius. Nothing to draw.
+  if (r <= 0) return;
   vctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   vctx.clearRect(0, 0, w, h);
-  const cx = w / 2, cy = h / 2, r = Math.min(cx, cy) - 8;
 
   vctx.strokeStyle = css('--line'); vctx.lineWidth = 1;
   for (const frac of [1, 0.66, 0.33]) {
@@ -538,12 +548,37 @@ function handle(path, v) {
   if (path === 'performance.maneuver.database' && v && typeof v === 'object') return onDatabase(v);
 }
 
+let activeFrame = null;
+
+// A row for something this boat cannot measure is hidden, not filled with a
+// dash. A dash reads as "the instrument is broken"; absent reads as absent.
+function showRow(id, on) {
+  const e = el(id);
+  if (e) e.style.display = on ? '' : 'none';
+}
+
 function onState(s) {
   const name = s.state || 'Straight';
   el('state').textContent = s.stale ? name + ' · stale' : name;
   el('state').className = 'badge state-' + name;
 
-  el('vStw').textContent = n2(s.stwKnots, ' kn');
+  const can = s.can || {};
+  if (s.frame) activeFrame = s.frame;
+  const modeEl = el('mode');
+  modeEl.textContent = s.mode || 'waiting for instruments';
+  modeEl.className = 'pill' + (can.measureCost ? ' ok' : ' warn');
+
+  // With no log the first row IS the speed over the ground; showing it
+  // twice under two headings is not more information.
+  showRow('rowSog', s.frame !== 'ground');
+  showRow('rowVmg', !!can.measureVmg);
+  showRow('rowTwa', !!can.nameTheManoeuvre);
+  showRow('rowAwa', s.awaDeg !== null && s.awaDeg !== undefined);
+  showRow('rowRudder', !!can.measureHelm);
+  showRow('rowTack', !!s.tack);
+  el('lblSpeed').textContent = s.frame === 'ground' ? 'Speed over ground' : 'Speed through water';
+
+  el('vStw').textContent = n2(s.frame === 'ground' ? s.sogKnots : s.stwKnots, ' kn');
   el('vVmg').textContent = n2(s.vmgKnots, ' kn');
   el('vSog').textContent = n2(s.sogKnots, ' kn');
   el('vTwa').textContent = n1(s.twaDeg, '°');
@@ -557,10 +592,11 @@ function onState(s) {
   if (typeof s.awaDeg === 'number') {
     awaShown = s.awaDeg;
     el('vAwa').textContent = s.awaDeg.toFixed(0) + '°';
+  } else {
+    awaShown = null;
   }
+  showRow('windBlock', awaShown !== null);
 
-  // The instrument health line. The plugin says in its own status when it is
-  // discarding samples; here the useful signal is whether the feed is live.
   const health = el('health');
   if (s.stale) { health.textContent = 'instruments: no data'; health.className = 'pill bad'; }
   else { health.textContent = 'instruments: live'; health.className = 'pill ok'; }
@@ -571,7 +607,7 @@ function onState(s) {
   if (!s.stale) {
     addSample({
       t: Date.now(),
-      stw: s.stwKnots, vmg: s.vmgKnots,
+      stw: s.frame === 'ground' ? s.sogKnots : s.stwKnots, vmg: s.vmgKnots,
       twa: s.twaDeg, rudder: s.rudderDeg, cog: s.cogDeg
     });
   }
@@ -585,10 +621,20 @@ function onState(s) {
 
 function onSummary(s) {
   el('cType').textContent = s.type || '—';
+  showRow('rowNamed', !!s.namedBy);
+  el('cNamed').textContent = s.namedBy === 'wind' ? 'the wind instrument'
+    : s.namedBy === 'session speed' ? 'this session\u2019s own speeds'
+    : '—';
   el('cLost').textContent = n1(s.metersLost, ' m');
   el('cLostRect').textContent = n1(s.metersLostRectified, ' m');
   el('cRec').textContent = n1(s.recoveryDurationSec, ' s');
-  el('cStw').textContent = `${n2(s.minStwKnots, '')} / ${n2(s.maxStwKnots, ' kn')}`;
+  el('cStw').textContent =
+    `${n2(s.entrySpeedKnots, '')} / ${n2(s.minSpeedKnots, '')} / ${n2(s.maxSpeedKnots, ' kn')}`;
+  el('cCourse').textContent = (typeof s.courseChangeDeg === 'number')
+    ? (s.courseChangeDeg > 0 ? '+' : '') + s.courseChangeDeg + '°' : '—';
+  el('cFrame').textContent = s.measuredIn || '—';
+  showRow('rowOver', s.maxOverturnTWA !== undefined);
+  showRow('rowDead', s.timeInDeadZoneSec !== undefined);
   el('cOver').textContent = n1(s.maxOverturnTWA, '°');
   el('cDead').textContent = n1(s.timeInDeadZoneSec, ' s');
   el('cDist').textContent = `${n1(s.actualDistanceMeters, '')} / ${n1(s.theoreticalDistanceMeters, ' m')}`;
@@ -604,16 +650,26 @@ function onSummary(s) {
 }
 
 function onDatabase(db) {
-  for (const [key, cat] of [['t', db.tacks], ['g', db.gybes]]) {
+  // The history is kept per measurement frame, because a metre lost through
+  // the water and a metre lost over the ground are different quantities.
+  // Only the frame the boat is measuring in right now is shown.
+  const frames = db.frames || {};
+  const frame = frames[activeFrame] || frames.water || frames.ground || {};
+  const turns = (frame.turns && frame.turns.count) || 0;
+  for (const [key, cat] of [['t', frame.tacks], ['g', frame.gybes]]) {
     const c = cat || {};
     const a = c.averages || {};
     el(key + 'N').textContent = c.count || 0;
     el(key + 'X').textContent = c.excluded || 0;
     el(key + 'Lost').textContent = n1(a.metersLost, ' m');
     el(key + 'Rec').textContent = n1(a.recoveryDurationSec, ' s');
-    el(key + 'Drop').textContent = n2(a.minStwKnots, ' kn');
+    el(key + 'Drop').textContent = n2(a.minSpeedKnots, ' kn');
     board(key + 'Board', c.topTen);
   }
+  el('tTurns').textContent = turns;
+  el('gTurns').textContent = turns;
+  showRow('rowTurnsT', turns > 0);
+  showRow('rowTurnsG', turns > 0);
 }
 
 function board(id, rows) {

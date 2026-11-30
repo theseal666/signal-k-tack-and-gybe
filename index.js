@@ -2,6 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const { createLossIntegrator, classifyLoss } = require('./lib/loss');
 const { createSanityCounter } = require('./lib/sanity');
+const { createCapability } = require('./lib/capability');
 
 module.exports = function (app) {
   const plugin = {};
@@ -25,6 +26,12 @@ module.exports = function (app) {
   // No tack or gybe takes five minutes. Anything longer is a bug, not a manoeuvre.
   const MAX_MANOEUVRE_SEC = 300;
 
+  // And almost none is over in five seconds. A boat back up to speed that
+  // fast never left it. Eight was tried first and cost a real manoeuvre on
+  // 2026-10-03, so the floor sits where it only removes the detections that
+  // are over before the boat could have slowed.
+  const MIN_MANOEUVRE_SEC = 5;
+
   // 150 ticks at 200 ms = 30 s, enough to reach back past the start of a turn
   // when picking the pre-manoeuvre baseline (see the Pending -> InTurn block).
   const BUFFER_SIZE = 150;
@@ -36,14 +43,55 @@ module.exports = function (app) {
   let inTurnStartTime = 0; // gate to prevent instant InTurn→Recovery at sign-crossing
   let pendingStartTime = 0;
 
-  let snapshotEntrySTW = 0; // knots
-  let snapshotEntryVMG = 0; // knots
+  // The speed the cost is measured against, in the frame the boat can
+  // actually report: through the water where there is a log, over the ground
+  // where there is only a GNSS. See lib/capability.js for why the two may
+  // never be mixed.
+  let baselineSpeedKn = 0;
+  let snapshotEntryVMG = 0; // knots, only meaningful with a wind instrument
   let snapshotEntryTWA = 0; // degrees
 
-  let minSTW = 99; let maxSTW = 0;
+  let minSpeedKn = 99; let maxSpeedKn = 0;
+  // Every speed sample taken during the manoeuvre, with its time.
+  //
+  // The dip test does not use the single lowest reading: over the ground, a
+  // boat surfing downwind falls into a wave trough several times a minute,
+  // and one trough inside a hundred-second recovery was enough to make an
+  // ordinary alteration of course look like a gybe. Nor does it use the
+  // median over the turn, which includes the fast approach and is barely
+  // below the entry speed. It uses the slowest five seconds: a trough lasts
+  // one or two, the slow part of a tack lasts five to fifteen.
+  const DIP_WINDOW_MS = 5000;
+  let turnSpeeds = [];
   let minVMG = 99; let maxVMG = 0;
   let maxOverturnTWA = 0;
   let timeInDeadZone = 0;
+
+  // What the boat is publishing, and what that lets the plugin say.
+  const capability = createCapability();
+  let mode = null;
+
+  // Settled-leg speeds, for telling a tack from a gybe with no wind
+  // instrument aboard.
+  //
+  // The obvious idea — look at how deep the speed dip is — does not work.
+  // Measured against 2026-10-03, tacks dipped to 0.59 to 0.66 of the speed
+  // they went in with and gybes to 0.62 to 0.75: the two overlap completely.
+  // The speed going IN separates them cleanly on that day, 6.1 to 7.3 kn on
+  // the beats against 9.2 to 10.0 on the runs, but those are numbers about
+  // one boat in one breeze, so they are learned from the session rather than
+  // configured. A manoeuvre entered below the session's median settled speed
+  // was a beat.
+  //
+  // When the session has only one mode — a delivery, a single long leg — the
+  // median means nothing and the manoeuvre is published as an unnamed Turn.
+  // The cost of it is still measured; only the label is withheld.
+  const SESSION_SPEED_MS = 30 * 60 * 1000;
+  const SESSION_SAMPLE_MS = 5000;
+  const SESSION_MIN_SAMPLES = 24;
+  const SESSION_MIN_SPREAD = 0.12;   // (p75 - p25) / median
+  let sessionSpeeds = [];
+  let lastSessionSampleAt = 0;
 
   // Distance and loss integrals live in lib/loss.js — see the comment there
   // for why the reported loss is the signed deficit and not the rectified sum.
@@ -89,6 +137,25 @@ module.exports = function (app) {
   // GNSS is not publishing, the gate opens and the old wind-only behaviour
   // stands — degraded, and said out loud in the status line.
   const COURSE_WINDOW_MS = 14000;
+  const ENTRY_WINDOW_MS = 6000;    // the swing that makes a turn a candidate
+  const ENTRY_COURSE_DEG = 15;
+  const SETTLE_WINDOW_MS = 4000;   // the swing that says the turn is over
+  const SETTLE_COURSE_DEG = 12;
+
+  // A tack or a gybe stops the boat; an alteration of course does not.
+  //
+  // With a wind instrument the sign change proves the sails crossed, and
+  // that is the physical event. Without one, a sustained course change is
+  // all there is to go on, and a boat bearing away round a mark or dodging a
+  // ship looks exactly like a gybe: replayed over 2026-10-03 with the wind
+  // stripped out, the detector reported 49 manoeuvres where the GNSS course
+  // shows 12.
+  //
+  // What separates them is the speed. Over those same detections the real
+  // manoeuvres dipped to a median 0.66 of the speed they went in with, and
+  // the false ones to 0.95 — they barely slowed at all. At this threshold
+  // the day goes from 10 right and 39 wrong to 7 right and 4 wrong.
+  const MAX_MANOEUVRE_DIP = 0.75;
   const CONFIRM_COURSE_DEG = 25;   // already turning, at confirmation
   const NET_COURSE_DEG = 40;       // actually turned, at completion
   const MIN_SOG_KNOTS = 2.5;       // GNSS course is noise below this
@@ -171,22 +238,36 @@ module.exports = function (app) {
   // an artefact of the change, which is the one thing a "are we getting
   // better" leaderboard must not do — so an older file is set aside rather
   // than merged or silently reused.
-  const DATABASE_SCHEMA_VERSION = 2;
+  // Version 3 keys the history by the frame the cost was measured in. A
+  // metre lost through the water and a metre lost over the ground are not
+  // the same quantity — over the ground a knot of current makes the same
+  // manoeuvre cost differently on each board — so pooling them would turn a
+  // change of instruments into an apparent change of crew.
+  const DATABASE_SCHEMA_VERSION = 3;
 
   function defaultCategory() {
     return {
       count: 0,
       excluded: 0,
-      averages: { metersLost: 0, recoveryDurationSec: 0, minStwKnots: 0 },
+      averages: { metersLost: 0, recoveryDurationSec: 0, minSpeedKnots: 0 },
       topTen: []
+    };
+  }
+
+  function defaultFrame() {
+    return {
+      tacks: defaultCategory(),
+      gybes: defaultCategory(),
+      // Manoeuvres the plugin could measure but not name, for want of a wind
+      // instrument and a session with two modes in it.
+      turns: defaultCategory()
     };
   }
 
   function defaultDatabase() {
     return {
       schemaVersion: DATABASE_SCHEMA_VERSION,
-      tacks: defaultCategory(),
-      gybes: defaultCategory()
+      frames: { water: defaultFrame(), ground: defaultFrame() }
     };
   }
   let performanceDatabase = defaultDatabase();
@@ -212,22 +293,23 @@ module.exports = function (app) {
     try {
       if (historyFilePath && fs.existsSync(historyFilePath)) {
         const loaded = JSON.parse(fs.readFileSync(historyFilePath, 'utf8'));
-        const usable = loaded && loaded.tacks && loaded.gybes;
+        const usable = loaded && (loaded.frames || (loaded.tacks && loaded.gybes));
         const sameSchema = usable && loaded.schemaVersion === DATABASE_SCHEMA_VERSION;
 
         if (sameSchema) {
           performanceDatabase = loaded;
-          if (!performanceDatabase.tacks.excluded) performanceDatabase.tacks.excluded = 0;
-          if (!performanceDatabase.gybes.excluded) performanceDatabase.gybes.excluded = 0;
+          for (const f of Object.keys(performanceDatabase.frames)) {
+            const fr = performanceDatabase.frames[f];
+            if (!fr.turns) fr.turns = defaultCategory();
+            for (const k of Object.keys(fr)) if (!fr[k].excluded) fr[k].excluded = 0;
+          }
         } else {
           // Keep the old numbers — they are real manoeuvres, just measured
           // with the biased estimator — but out of the way, so nothing
           // compares them against the new ones.
           const archived = archiveHistoryDatabase();
           app.debug(
-            usable
-              ? `metres lost is now the unbiased integral, so the old leaderboard is not comparable. Previous history ${archived ? 'moved to ' + path.basename(archived) : 'left in place'}; starting fresh.`
-              : `Old database format detected. Previous history ${archived ? 'moved to ' + path.basename(archived) : 'left in place'}; starting fresh with the split tack/gybe schema.`
+            `The history is kept per measurement frame now, and the old file does not say which frame its numbers were in. Previous history ${archived ? 'moved to ' + path.basename(archived) : 'left in place'}; starting fresh.`
           );
         }
       }
@@ -277,9 +359,24 @@ module.exports = function (app) {
     return ` — ignoring ${sanity.rejectedTotal} implausible samples (worst: ${name}, ${worst.count})`;
   }
 
+  // How many of each, in the frame the boat is currently measuring in.
+  function tally(frameDb) {
+    const bits = [`${frameDb.tacks.count} tacks`, `${frameDb.gybes.count} gybes`];
+    if (frameDb.turns.count) bits.push(`${frameDb.turns.count} unnamed turns`);
+    return bits.join(', ');
+  }
+
   function logManeuver(summary) {
     const db = performanceDatabase;
-    const cat = summary.type === 'Gybe' ? db.gybes : db.tacks;
+    const frameDb = db.frames[summary.frame];
+    // Nothing to file it under: no speed source, so no cost was measured.
+    if (!frameDb) {
+      emitDelta('performance.maneuver.lastSummary', summary);
+      return;
+    }
+    const cat = summary.type === 'Gybe' ? frameDb.gybes
+              : summary.type === 'Tack' ? frameDb.tacks
+              : frameDb.turns;
 
     // A manoeuvre measured against an unrepresentative baseline is still
     // published — the crew saw it happen — but it does not enter the averages
@@ -291,7 +388,7 @@ module.exports = function (app) {
       emitDelta('performance.maneuver.lastSummary', summary);
       emitDelta('performance.maneuver.database', db);
       app.setPluginStatus(
-        `${db.tacks.count} tacks, ${db.gybes.count} gybes — last: ${summary.type} not comparable (${summary.excludedReason})${sanitySuffix()}`
+        `${tally(frameDb)} ${summary.frame === 'water' ? 'through the water' : 'over the ground'} — last: ${summary.type} not comparable (${summary.excludedReason})${sanitySuffix()}`
       );
       return;
     }
@@ -302,15 +399,15 @@ module.exports = function (app) {
       cat.averages = {
         metersLost: summary.metersLost,
         recoveryDurationSec: summary.recoveryDurationSec,
-        minStwKnots: summary.minStwKnots
+        minSpeedKnots: summary.minSpeedKnots
       };
     } else {
       cat.averages.metersLost =
         Number(((cat.averages.metersLost * (n - 1) + summary.metersLost) / n).toFixed(1));
       cat.averages.recoveryDurationSec =
         Number(((cat.averages.recoveryDurationSec * (n - 1) + summary.recoveryDurationSec) / n).toFixed(1));
-      cat.averages.minStwKnots =
-        Number(((cat.averages.minStwKnots * (n - 1) + summary.minStwKnots) / n).toFixed(2));
+      cat.averages.minSpeedKnots =
+        Number(((cat.averages.minSpeedKnots * (n - 1) + summary.minSpeedKnots) / n).toFixed(2));
     }
     cat.topTen.push(summary);
     cat.topTen.sort((a, b) => a.metersLost - b.metersLost);
@@ -319,7 +416,7 @@ module.exports = function (app) {
     emitDelta('performance.maneuver.lastSummary', summary);
     emitDelta('performance.maneuver.database', db);
     app.setPluginStatus(
-      `${db.tacks.count} tacks, ${db.gybes.count} gybes — last: ${summary.type} ${summary.metersLost} m lost, ${summary.recoveryDurationSec} s${sanitySuffix()}`
+      `${tally(frameDb)} ${summary.frame === 'water' ? 'through the water' : 'over the ground'} — last: ${summary.type} ${summary.metersLost} m lost, ${summary.recoveryDurationSec} s${sanitySuffix()}`
     );
   }
 
@@ -457,24 +554,29 @@ module.exports = function (app) {
     let pre = rollingHistory.filter(
       (h) => now - h.ts >= BASELINE_TO_MS && now - h.ts <= BASELINE_FROM_MS
     );
-    // Prefer samples where the helm was settled, if we have enough of them.
+    // Prefer samples where the helm was settled — but only if most of the
+    // window was. Five samples out of forty-five is not "the settled part of
+    // the approach", it is whatever five moments the rudder channel happened
+    // to report quietly, and on a boat whose rudder channel carries 9 990
+    // impossible readings that is not the same thing.
     const settled = pre.filter((h) => (h.rud === undefined ? true : h.rud < 5));
-    if (settled.length >= 5) pre = settled;
+    if (settled.length >= Math.max(5, pre.length * 0.5)) pre = settled;
 
     if (pre.length >= 3) {
-      snapshotEntrySTW = median(pre.map((h) => h.stw));
-      snapshotEntryVMG = median(pre.map((h) => h.vmg));
+      baselineSpeedKn = median(pre.map((h) => h.spd).filter(Number.isFinite));
+      snapshotEntryVMG = median(pre.map((h) => h.vmg).filter(Number.isFinite));
       snapshotEntryTWA = Math.abs(median(pre.map((h) => Math.abs(h.twa))));
     } else {
       const base = rollingHistory[0];
       if (base) {
-        snapshotEntrySTW = base.stw;
+        baselineSpeedKn = base.spd;
         snapshotEntryVMG = base.vmg;
         snapshotEntryTWA = Math.abs(base.twa);
       }
     }
     maxOverturnTWA = 0;
     timeInDeadZone = 0;
+    turnSpeeds = [];
     loss.reset();
     actualVmgDistanceMeters = 0; theoreticalVmgDistanceMeters = 0;
     recoveryHeldSince = 0;
@@ -490,9 +592,39 @@ module.exports = function (app) {
     // none.
     const sogs = pre.map((h) => h.sog).filter((v) => v !== null && v !== undefined);
     baselineSOG = sogs.length >= 3 ? median(sogs) : null;
-    if (!Number.isFinite(snapshotEntrySTW) || snapshotEntrySTW < MIN_BASELINE_KNOTS) return false;
+    if (!Number.isFinite(baselineSpeedKn) || baselineSpeedKn < MIN_BASELINE_KNOTS) return false;
     if (baselineSOG !== null && baselineSOG < MIN_SOG_KNOTS) return false;
     return true;
+  }
+
+  // The mean speed over the slowest `ms` of a manoeuvre.
+  function slowestWindow(samples, ms) {
+    if (!samples.length) return 0;
+    let best = Infinity;
+    for (let i = 0; i < samples.length; i++) {
+      let sum = 0, n = 0;
+      for (let j = i; j < samples.length && samples[j].t - samples[i].t <= ms; j++) {
+        sum += samples[j].kn; n++;
+      }
+      // Only windows that actually span the period, so the tail of the
+      // manoeuvre does not win by being short.
+      if (n && (samples[Math.min(samples.length - 1, i + n - 1)].t - samples[i].t >= ms * 0.6
+                || samples.length < 4)) {
+        best = Math.min(best, sum / n);
+      }
+    }
+    return Number.isFinite(best) ? best : samples[0].kn;
+  }
+
+  // Tack or gybe with no wind instrument: was this manoeuvre entered slower
+  // or faster than the rest of the session? See the SESSION_* constants.
+  function nameFromSession(entryKn) {
+    if (sessionSpeeds.length < SESSION_MIN_SAMPLES) return null;
+    const v = sessionSpeeds.map((x) => x.kn).sort((a, b) => a - b);
+    const at = (q) => v[Math.min(v.length - 1, Math.floor(q * v.length))];
+    const med = at(0.5), p25 = at(0.25), p75 = at(0.75);
+    if (!med || (p75 - p25) / med < SESSION_MIN_SPREAD) return null;
+    return entryKn < med ? 'Tack' : 'Gybe';
   }
 
   // ── Analysis pipeline ───────────────────────────────────────────────────────
@@ -502,27 +634,66 @@ module.exports = function (app) {
     if (!Number.isFinite(dt) || dt <= 0) dt = 0.2;
     lastAnalysisTime = now;
 
-    if (cfg.simulate) stepSimulation(now);
+    if (cfg.simulate) {
+      stepSimulation(now);
+      // The simulation writes the live variables directly, so the capability
+      // tracker would otherwise see a boat with no instruments at all.
+      for (const p of ['navigation.speedThroughWater', 'environment.wind.angleTrueWater',
+                       'environment.wind.angleApparent', 'steering.rudderAngle',
+                       'environment.wind.speedTrue', 'navigation.courseOverGroundTrue',
+                       'navigation.speedOverGround']) {
+        capability.saw(p, now, true);
+      }
+      currentCOG = ((currentTWA * 180 / Math.PI + 360) % 360) * Math.PI / 180;
+      currentSOG = currentSTW;
+    }
 
     pushCourse(now, currentCOG);
-    const sogKnots = currentSOG === null ? null : msToKnots(currentSOG);
+    mode = capability.snapshot(now);
 
+    const sogKnots = currentSOG === null ? null : msToKnots(currentSOG);
     const stwKnots = msToKnots(currentSTW);
+
+    // The speed the cost is measured against. Where there is a log it is the
+    // speed through the water, which takes the tide out of the number; where
+    // there is only a GNSS it is the speed over the ground, which does not.
+    const speedMS = mode.frame === 'water' ? currentSTW
+                  : mode.frame === 'ground' ? currentSOG : null;
+    const speedKn = speedMS === null ? null : msToKnots(speedMS);
+
     const twaDeg = currentTWA * 180.0 / Math.PI;
     const awaDeg = currentAWA * 180.0 / Math.PI;
     const rudderDeg = currentRudder * 180.0 / Math.PI;
-    const liveVmgMS = currentSTW * Math.cos(currentTWA);
-    const vmgKnots = msToKnots(liveVmgMS);
-    const tack = awaDeg < 0 ? 'port' : 'starboard';
+    // VMG needs a wind angle. Without one it is not zero, it is unknown.
+    const liveVmgMS = mode.features.wind && speedMS !== null
+      ? speedMS * Math.cos(currentTWA) : null;
+    const vmgKnots = liveVmgMS === null ? null : msToKnots(liveVmgMS);
+    const tack = mode.features.apparentWind ? (awaDeg < 0 ? 'port' : 'starboard') : null;
 
-    // Emit a stale heartbeat when instruments have been quiet for > 2 s
+    // Emit a stale heartbeat when instruments have been quiet for > 2 s.
+    //
+    // And throw away what was being carried, because none of it survives the
+    // gap. The rolling buffer is the pre-manoeuvre baseline: after a silence
+    // it still holds readings from before it, and a manoeuvre begun on the
+    // first sample back then gets measured against a boat that was sailing
+    // ten minutes ago. In the test fixture that produced a manoeuvre needing
+    // 95% of 11.34 kn to finish, which never came, and it ran the full
+    // 300 s to the backstop. A manoeuvre interrupted by an instrument
+    // dropout cannot be measured either, so it is abandoned rather than
+    // published across the hole.
     if (!lastDataTimestamp || (now - lastDataTimestamp) > 2000) {
+      if (currentState === 'InTurn' || currentState === 'Recovery') {
+        app.debug(`abandoning ${maneuverType}: the instruments went quiet mid-manoeuvre`);
+      }
+      currentState = 'Straight';
+      maneuverType = 'Straight';
+      recoveryHeldSince = 0;
+      courseAtStart = null;
+      rollingHistory = [];
+      cogHistory = [];
       emitDelta('performance.maneuver.state', {
         state: currentState, stale: true,
-        stwKnots: Number(stwKnots.toFixed(3)),
-        twaDeg: Number(twaDeg.toFixed(2)),
-        awaDeg: Number(awaDeg.toFixed(2)),
-        tack
+        frame: mode.frame, mode: mode.describe, can: mode.can
       });
       return;
     }
@@ -530,8 +701,9 @@ module.exports = function (app) {
     // Maintain rolling pre-manoeuvre snapshot buffer
     if (currentState === 'Straight' || currentState === 'Pending') {
       rollingHistory.push({
+        spd: speedKn === null ? null : Number(speedKn.toFixed(3)),
         stw: Number(stwKnots.toFixed(3)),
-        vmg: Number(vmgKnots.toFixed(3)),
+        vmg: vmgKnots === null ? null : Number(vmgKnots.toFixed(3)),
         twa: Number(twaDeg.toFixed(2)),
         rud: Math.abs(rudderDeg),
         sog: sogKnots === null ? null : Number(sogKnots.toFixed(3)),
@@ -540,12 +712,31 @@ module.exports = function (app) {
       if (rollingHistory.length > BUFFER_SIZE) rollingHistory.shift();
     }
 
+    // The session's own settled speeds, sampled while the boat is going
+    // straight. This is what names a manoeuvre when there is no wind
+    // instrument to name it with.
+    if (currentState === 'Straight' && speedKn !== null && speedKn >= MIN_BASELINE_KNOTS
+        && (now - lastSessionSampleAt) >= SESSION_SAMPLE_MS) {
+      lastSessionSampleAt = now;
+      sessionSpeeds.push({ t: now, kn: speedKn });
+      const cut = now - SESSION_SPEED_MS;
+      while (sessionSpeeds.length && sessionSpeeds[0].t < cut) sessionSpeeds.shift();
+    }
+
     // ── Entry detection ──────────────────────────────────────────────────────
-    // Tacks: upwind (|TWA| < 40°), gybes: downwind (|TWA| > 110°)
-    if (currentState === 'Straight') {
-      const isUpwind = Math.abs(twaDeg) < 40;
-      const isDownwind = Math.abs(twaDeg) > 110;
-      if (Math.abs(rudderDeg) > cfg.entryRudderDeg && (isUpwind || isDownwind)) {
+    // Something is happening: either the helm has moved, where there is a
+    // rudder sensor to say so, or the course has begun to swing. The rudder
+    // sees it a second or two earlier, which is why it is still used where
+    // it exists; the course is what every boat has.
+    if (currentState === 'Straight' && mode.can.detect) {
+      const helmOver = mode.features.rudder && Math.abs(rudderDeg) > cfg.entryRudderDeg;
+      const swing = courseChangeOver(now, ENTRY_WINDOW_MS);
+      const swinging = swing !== null && Math.abs(swing) >= ENTRY_COURSE_DEG;
+      // With a wind instrument, only from a point of sail you can tack or
+      // gybe from. Without one, any sustained turn is a candidate.
+      const plausiblePointOfSail = !mode.features.wind
+        || Math.abs(twaDeg) < 40 || Math.abs(twaDeg) > 110;
+      if ((helmOver || swinging) && plausiblePointOfSail) {
         currentState = 'Pending';
         pendingStartTime = now;
       }
@@ -561,30 +752,47 @@ module.exports = function (app) {
 
       const confirmTack = signChange && Math.abs(twaDeg) < 20;
       const confirmGybe = signChange && Math.abs(twaDeg) > 150;
+      const windConfirms = confirmTack || confirmGybe;
 
       const turning = courseChangeOver(now, COURSE_WINDOW_MS);
-      const courseGateOpen = turning === null
-        ? true                                   // no GNSS course to gate on
-        : Math.abs(turning) >= CONFIRM_COURSE_DEG;
+      const courseConfirms = turning !== null && Math.abs(turning) >= CONFIRM_COURSE_DEG;
       const outOfRefractory = !lastManoeuvreEndedAt
         || (now - lastManoeuvreEndedAt) >= REFRACTORY_MS;
 
-      if ((confirmTack || confirmGybe) && courseGateOpen && outOfRefractory) {
-        const type = confirmTack ? 'Tack' : 'Gybe';
+      // With both, the wind angle says WHEN — the sign change is the instant
+      // the sails cross — and the course says WHETHER. With only one of them,
+      // that one decides alone, and the plugin says which in its mode.
+      const confirmed = (mode.features.course && mode.features.wind)
+        ? (windConfirms && courseConfirms)
+        : mode.features.course ? courseConfirms
+        : windConfirms;
+
+      if (confirmed && outOfRefractory) {
+        const type = windConfirms
+          ? (confirmTack ? 'Tack' : 'Gybe')
+          : null;   // named at completion, from the session, if it can be
         if (beginManoeuvre(now)) {
           courseAtStart = courseBefore(now);
           currentState = 'InTurn';
-          maneuverType = type;
+          maneuverType = type || 'Turn';
           startTime = now;
           inTurnStartTime = now;
-          minSTW = stwKnots; maxSTW = stwKnots;
-          minVMG = vmgKnots; maxVMG = vmgKnots;
+          minSpeedKn = speedKn === null ? 0 : speedKn;
+          maxSpeedKn = speedKn === null ? 0 : speedKn;
+          minVMG = vmgKnots === null ? 99 : vmgKnots;
+          maxVMG = vmgKnots === null ? 0 : vmgKnots;
         } else {
-          app.debug(`ignoring ${type}: before it the boat was doing ${snapshotEntrySTW.toFixed(2)} kn through the water` + (baselineSOG === null ? '' : ` and ${baselineSOG.toFixed(2)} kn over the ground`) + ` — nothing to measure against`);
+          app.debug(`ignoring a turn: before it the boat was doing ${baselineSpeedKn.toFixed(2)} kn ${mode.frame === 'water' ? 'through the water' : 'over the ground'} — nothing to measure against`);
           currentState = 'Straight';
         }
-      } else if (timeInPending > 10.0) {
-        currentState = 'Straight'; // no committed crossing — cancel
+      } else if (timeInPending > 10.0 && !courseConfirms) {
+        // Cancel a stale candidate — but not while the boat is still
+        // turning. The helm moves before the course does, so with a rudder
+        // sensor Pending opens a few seconds earlier, and a fixed ten-second
+        // window could then close again before the sails crossed. Measured
+        // against 2026-10-03 that cost one manoeuvre of twelve: the same day
+        // with the rudder channel ignored found eleven.
+        currentState = 'Straight';
       }
     }
 
@@ -599,7 +807,7 @@ module.exports = function (app) {
       // 2026-08-16 it reported 0 of the 7 manoeuvres the GNSS course shows.
       const elapsedSec = (now - startTime) / 1000.0;
       if (elapsedSec > MAX_MANOEUVRE_SEC) {
-        app.debug(`abandoning ${maneuverType} after ${elapsedSec.toFixed(0)} s without recovering to ${(cfg.recoveryFraction * 100).toFixed(0)}% of ${snapshotEntrySTW.toFixed(2)} kn`);
+        app.debug(`abandoning ${maneuverType} after ${elapsedSec.toFixed(0)} s without recovering to ${(cfg.recoveryFraction * 100).toFixed(0)}% of ${baselineSpeedKn.toFixed(2)} kn`);
         currentState = 'Straight';
         maneuverType = 'Straight';
         recoveryHeldSince = 0;
@@ -607,40 +815,56 @@ module.exports = function (app) {
         lastManoeuvreEndedAt = now;
         emitDelta('performance.maneuver.state', {
           state: currentState, abandoned: true,
-          stwKnots: Number(stwKnots.toFixed(3)),
-          twaDeg: Number(twaDeg.toFixed(2)),
-          awaDeg: Number(awaDeg.toFixed(2)),
-          tack
+          frame: mode.frame, mode: mode.describe,
+          speedKnots: speedKn === null ? null : Number(speedKn.toFixed(2))
         });
         return;
       }
 
-      minSTW = Math.min(minSTW, stwKnots);
-      maxSTW = Math.max(maxSTW, stwKnots);
-      minVMG = Math.min(minVMG, vmgKnots);
-      maxVMG = Math.max(maxVMG, vmgKnots);
+      if (speedKn !== null) {
+        minSpeedKn = Math.min(minSpeedKn, speedKn);
+        maxSpeedKn = Math.max(maxSpeedKn, speedKn);
+        turnSpeeds.push({ t: now, kn: speedKn });
+      }
 
-      const overturn = Math.max(0, Math.abs(twaDeg) - snapshotEntryTWA);
-      if (overturn > maxOverturnTWA) maxOverturnTWA = overturn;
+      // Everything below the line needs a wind instrument. Without one these
+      // stay at zero and are left out of the summary rather than published
+      // as measurements of nothing.
+      if (mode.features.wind) {
+        const overturn = Math.max(0, Math.abs(twaDeg) - snapshotEntryTWA);
+        if (overturn > maxOverturnTWA) maxOverturnTWA = overturn;
+        if (Math.abs(twaDeg) < 20) timeInDeadZone += dt;
+        if (vmgKnots !== null) {
+          minVMG = Math.min(minVMG, vmgKnots);
+          maxVMG = Math.max(maxVMG, vmgKnots);
+          actualVmgDistanceMeters += liveVmgMS * dt;
+          theoreticalVmgDistanceMeters +=
+            knotsToMS(snapshotEntryVMG) * Math.cos(snapshotEntryTWA * Math.PI / 180.0) * dt;
+        }
+      }
 
-      if (Math.abs(twaDeg) < 20) timeInDeadZone += dt;
-
-      loss.add(knotsToMS(snapshotEntrySTW), currentSTW, dt);
-      actualVmgDistanceMeters += liveVmgMS * dt;
-      theoreticalVmgDistanceMeters +=
-        knotsToMS(snapshotEntryVMG) * Math.cos(snapshotEntryTWA * Math.PI / 180.0) * dt;
+      if (speedMS !== null) loss.add(knotsToMS(baselineSpeedKn), speedMS, dt);
 
       // InTurn → Recovery: boat has passed the apex and sails are filling.
       // Gate of 500 ms prevents a false transition at the exact sign-crossing tick
       // (where |TWA| would satisfy the condition immediately).
       if (currentState === 'InTurn' && (now - inTurnStartTime) > 500) {
-        if (maneuverType === 'Tack' && Math.abs(twaDeg) > 15 && Math.abs(twaDeg) < 90) {
-          // Sails filling on the new close-hauled course (past through-irons zone)
-          currentState = 'Recovery';
-        }
-        if (maneuverType === 'Gybe' && Math.abs(twaDeg) < 170) {
-          // Sails filling on the new gybe heading (past the dead-run zone)
-          currentState = 'Recovery';
+        if (mode.features.wind) {
+          if (maneuverType === 'Tack' && Math.abs(twaDeg) > 15 && Math.abs(twaDeg) < 90) {
+            // Sails filling on the new close-hauled course (past through-irons zone)
+            currentState = 'Recovery';
+          }
+          if (maneuverType === 'Gybe' && Math.abs(twaDeg) < 170) {
+            // Sails filling on the new gybe heading (past the dead-run zone)
+            currentState = 'Recovery';
+          }
+        } else {
+          // No wind instrument, so nothing can say when the sails filled.
+          // The turn is over when the boat has stopped turning.
+          const settling = courseChangeOver(now, SETTLE_WINDOW_MS);
+          if (settling !== null && Math.abs(settling) < SETTLE_COURSE_DEG) {
+            currentState = 'Recovery';
+          }
         }
       }
 
@@ -652,8 +876,8 @@ module.exports = function (app) {
         // when the boat sails faster than it, every manoeuvre measures as
         // free: all five gybes on 2026-10-03 closed at 1 to 8.6 s with
         // -0.3 to 1.2 m lost, which is not what a gybe costs.
-        const targetKnots = snapshotEntrySTW * cfg.recoveryFraction;
-        if (stwKnots >= targetKnots) {
+        const targetKnots = baselineSpeedKn * cfg.recoveryFraction;
+        if (speedKn !== null && speedKn >= targetKnots) {
           if (!recoveryHeldSince) recoveryHeldSince = now;
         } else {
           recoveryHeldSince = 0;
@@ -670,34 +894,69 @@ module.exports = function (app) {
             courseAtStart = null;
             return;
           }
+          // The speed test, for a boat with no wind instrument to prove the
+          // sails crossed.
+          const turnSpeed = slowestWindow(turnSpeeds, DIP_WINDOW_MS);
+          const dip = baselineSpeedKn > 0 ? turnSpeed / baselineSpeedKn : null;
+          if (!mode.features.wind && dip !== null && dip > MAX_MANOEUVRE_DIP) {
+            app.debug(`discarding a turn: speed only fell to ${(100 * dip).toFixed(0)}% of ${baselineSpeedKn.toFixed(2)} kn, so the boat altered course rather than tacked or gybed`);
+            currentState = 'Straight';
+            maneuverType = 'Straight';
+            recoveryHeldSince = 0;
+            courseAtStart = null;
+            lastManoeuvreEndedAt = now;
+            return;
+          }
+
           const metersLost = Number(loss.metersLost.toFixed(1));
           // Backstop. A manoeuvre lasting more than MAX_MANOEUVRE_SEC is not a
           // manoeuvre; publishing it poisons the averages and the leaderboard.
           const durationSec = Number(((now - startTime) / 1000.0).toFixed(1));
           const verdict = classifyLoss(metersLost, durationSec);
-          if (!Number.isFinite(durationSec) || durationSec < 0 || durationSec > MAX_MANOEUVRE_SEC) {
-            app.debug(`discarding ${maneuverType}: implausible duration ${durationSec} s`);
+          if (!Number.isFinite(durationSec) || durationSec < MIN_MANOEUVRE_SEC || durationSec > MAX_MANOEUVRE_SEC) {
+            app.debug(`discarding ${maneuverType}: ${durationSec} s is not a manoeuvre`);
             currentState = 'Straight';
             maneuverType = 'Straight';
             return;
           }
-          logManeuver({
+          // Name it, if it has not been named already. With a wind
+          // instrument it was named the moment the sails crossed; without
+          // one the session's own speeds decide, and if they cannot, it is
+          // published as a Turn rather than guessed at.
+          let namedBy = mode.features.wind ? 'wind' : null;
+          if (maneuverType === 'Turn') {
+            const guess = nameFromSession(baselineSpeedKn);
+            if (guess) { maneuverType = guess; namedBy = 'session speed'; }
+          }
+
+          const summary = {
             type: maneuverType,
             timestamp: new Date().toISOString(),
+            frame: mode.frame,
+            measuredIn: mode.frame === 'water' ? 'speed through the water' : 'speed over the ground',
+            namedBy,
+            mode: mode.describe,
             metersLost,
             metersLostRectified: Number(loss.metersLostRectified.toFixed(1)),
             comparable: verdict.comparable,
             excludedReason: verdict.reason,
             recoveryDurationSec: durationSec,
-            minStwKnots: Number(minSTW.toFixed(2)),
-            maxStwKnots: Number(maxSTW.toFixed(2)),
-            maxOverturnTWA: Number(maxOverturnTWA.toFixed(1)),
-            timeInDeadZoneSec: Number(timeInDeadZone.toFixed(2)),
+            entrySpeedKnots: Number(baselineSpeedKn.toFixed(2)),
+            turnSpeedKnots: Number(turnSpeed.toFixed(2)),
+            minSpeedKnots: Number(minSpeedKn.toFixed(2)),
+            maxSpeedKnots: Number(maxSpeedKn.toFixed(2)),
+            courseChangeDeg: netCourse === null ? null : Number(netCourse.toFixed(0)),
             actualDistanceMeters: Number(loss.actualDistanceMeters.toFixed(2)),
-            theoreticalDistanceMeters: Number(loss.theoreticalDistanceMeters.toFixed(2)),
-            actualVmgDistanceMeters: Number(actualVmgDistanceMeters.toFixed(2)),
-            theoreticalVmgDistanceMeters: Number(theoreticalVmgDistanceMeters.toFixed(2))
-          });
+            theoreticalDistanceMeters: Number(loss.theoreticalDistanceMeters.toFixed(2))
+          };
+          // Only what the instruments aboard can actually support.
+          if (mode.features.wind) {
+            summary.maxOverturnTWA = Number(maxOverturnTWA.toFixed(1));
+            summary.timeInDeadZoneSec = Number(timeInDeadZone.toFixed(2));
+            summary.actualVmgDistanceMeters = Number(actualVmgDistanceMeters.toFixed(2));
+            summary.theoreticalVmgDistanceMeters = Number(theoreticalVmgDistanceMeters.toFixed(2));
+          }
+          logManeuver(summary);
           currentState = 'Straight';
           maneuverType = 'Straight';
           recoveryHeldSince = 0;
@@ -715,10 +974,18 @@ module.exports = function (app) {
 
     emitDelta('performance.maneuver.state', {
       state: currentState,
-      stwKnots: Number(stwKnots.toFixed(3)),
-      twaDeg: Number(twaDeg.toFixed(2)),
-      awaDeg: Number(awaDeg.toFixed(2)),
-      rudderDeg: Number(rudderDeg.toFixed(1)),
+      // What the boat can measure right now, and what it therefore cannot.
+      // A dashboard that does not say this shows a dash where a number
+      // should be and leaves the reader to guess whether the instrument is
+      // broken or simply absent.
+      frame: mode.frame,
+      mode: mode.describe,
+      can: mode.can,
+      stwKnots: mode.features.course || currentSTW ? Number(stwKnots.toFixed(3)) : null,
+      speedKnots: speedKn === null ? null : Number(speedKn.toFixed(2)),
+      twaDeg: mode.features.wind ? Number(twaDeg.toFixed(2)) : null,
+      awaDeg: mode.features.apparentWind ? Number(awaDeg.toFixed(2)) : null,
+      rudderDeg: mode.features.rudder ? Number(rudderDeg.toFixed(1)) : null,
       cogDeg: cogDeg !== null ? Number(cogDeg.toFixed(1)) : null,
       sogKnots: sogKnots === null ? null : Number(sogKnots.toFixed(2)),
       courseChangeDeg: (() => {
@@ -726,7 +993,7 @@ module.exports = function (app) {
         return c === null ? null : Number(c.toFixed(0));
       })(),
       tack,
-      vmgKnots: Number(vmgKnots.toFixed(3)),
+      vmgKnots: vmgKnots === null ? null : Number(vmgKnots.toFixed(3)),
       // Same key the dashboard has always read, now carrying the unbiased
       // integral; the rectified sum rides alongside so the two stay visible.
       metersLostAccum: Number(loss.metersLost.toFixed(2)),
@@ -752,7 +1019,7 @@ module.exports = function (app) {
       simPhaseStart = monoNow();
       app.setPluginStatus('SIMULATION mode — watch the dashboard for tacks and gybes');
     } else {
-      app.setPluginStatus('Running — waiting for manoeuvres');
+      app.setPluginStatus('Running — listening for instruments');
       const localSub = {
         context: 'vessels.self',
         subscribe: [
@@ -783,6 +1050,10 @@ module.exports = function (app) {
                 // — and a believable one can manufacture the sign change
                 // that confirms a manoeuvre.
                 const v = sanity.accept(kv.path, kv.value);
+                // Every sample is reported to the capability tracker,
+                // believable or not: a channel that publishes faithfully and
+                // wrongly is not a working sensor.
+                capability.saw(kv.path, monoNow(), v !== null);
                 if (v === null) return;
                 switch (kv.path) {
                   case 'navigation.speedThroughWater':
@@ -812,6 +1083,8 @@ module.exports = function (app) {
     cogHistory = [];
     currentCOG = null; currentSOG = null;
     courseAtStart = null; lastManoeuvreEndedAt = 0;
+    capability.reset(); mode = null;
+    sessionSpeeds = []; lastSessionSampleAt = 0;
 
     if (analysisInterval) clearInterval(analysisInterval);
     lastAnalysisTime = monoNow();

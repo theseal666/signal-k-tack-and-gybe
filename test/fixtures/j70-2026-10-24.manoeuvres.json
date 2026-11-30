@@ -1,0 +1,27 @@
+{
+ "source": "J/70 sail number 1184, RaceBox Mini, 2026-10-24",
+ "note": "Three manoeuvres from a boat whose entire instrument suite is a GNSS puck: no wind, no speed through the water, no rudder. Course over ground is derived from the positions by tools/racebox-to-events.js, and the reference times come from the same positions, which is all there is. Unlike the Karukera fixture there is no independent channel to check against, so this proves the plugin runs and measures on this sensor set rather than that the times are right to the second. The three were chosen for a course change between 60 and 110 degrees, which is a tack or a gybe rather than a turn back down a leg.",
+ "manoeuvres": [
+  {
+   "kind": "unknown",
+   "startSec": 89.9,
+   "endSec": 101.9,
+   "netCourseDeg": -105.7,
+   "sogBeforeKn": 5.55
+  },
+  {
+   "kind": "unknown",
+   "startSec": 978.7,
+   "endSec": 987.7,
+   "netCourseDeg": 80.8,
+   "sogBeforeKn": 5.97
+  },
+  {
+   "kind": "unknown",
+   "startSec": 1877.5,
+   "endSec": 1886.5,
+   "netCourseDeg": -85.3,
+   "sogBeforeKn": 6.28
+  }
+ ]
+}
