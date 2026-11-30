@@ -69,13 +69,19 @@
   .banner.show { display: block; }
   .banner.excluded { background: #3b2800; color: #fcd34d; border: 1px solid #78350f; }
   .muted { color: var(--dimmer); font-size: 0.78rem; line-height: 1.35; }
-  canvas { display: block; max-width: 100%; }
+  /* The canvases are sized here, in CSS, and nowhere else. The drawing code
+     measures what the layout gave them and sets the bitmap to match; it must
+     never write back a size, or the next measurement reads its own output.
+     See fitCanvas(). */
+  canvas { display: block; }
+  #strip { width: 100%; height: 470px; }
+  #vessel { width: 240px; height: 240px; margin: 0 auto; }
 </style>
 </head>
 <body>
 
 <header>
-  <h1>MAT 12.20 — tack &amp; gybe</h1>
+  <h1>Tack &amp; gybe</h1>
   <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
     <div id="state" class="badge state-Straight">Straight</div>
     <div id="health" class="pill">instruments: waiting</div>
@@ -214,14 +220,27 @@ function niceStep(raw) {
   return (norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 5 ? 5 : 10) * mag;
 }
 
+// Match the bitmap to the size the layout has already given the element.
+//
+// This used to take the height from the canvas's own height attribute — the
+// same attribute it then overwrote with height * devicePixelRatio. On a
+// display where that ratio is exactly 1 the write is a no-op and nothing
+// shows. It is not 1 when the page is zoomed: Chrome's zoom sets it to 0.8,
+// 0.75, 1.25 and so on, and every redraw then multiplied the canvas by that
+// factor again. Measured on the boat's own dashboard at 0.8, the strip chart
+// went 470, 376, 301, 241, 193, 154, 123, 98, 78, 50 pixels tall and kept
+// going, and the wind needle shrank with it — the graph got smaller and
+// smaller until it was a line, and the boat went with it. At 1.25 it ran the
+// other way and was 4 383 px tall after ten frames.
+//
+// So: read from the layout box, write only the bitmap, never write a style.
 function fitCanvas(c) {
   const dpr = window.devicePixelRatio || 1;
-  const w = c.parentElement.clientWidth;
-  const h = Number(c.getAttribute('height'));
-  if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) {
-    c.width = Math.round(w * dpr); c.height = Math.round(h * dpr);
-    c.style.width = w + 'px'; c.style.height = h + 'px';
-  }
+  const box = c.getBoundingClientRect();
+  const w = Math.max(1, Math.round(box.width));
+  const h = Math.max(1, Math.round(box.height));
+  const bw = Math.round(w * dpr), bh = Math.round(h * dpr);
+  if (c.width !== bw || c.height !== bh) { c.width = bw; c.height = bh; }
   return { dpr, w, h };
 }
 
@@ -389,6 +408,10 @@ function render() {
   requestAnimationFrame(render);
 }
 window.addEventListener('resize', () => { dirty = true; });
+if (window.ResizeObserver) {
+  const ro = new ResizeObserver(() => { dirty = true; });
+  ro.observe(strip); ro.observe(vessel);
+}
 
 // ── the connection ────────────────────────────────────────────────────────
 // Signal K on this boat restarts often — 22 times in one day in October,
@@ -483,11 +506,16 @@ function onState(s) {
   if (s.stale) { health.textContent = 'instruments: no data'; health.className = 'pill bad'; }
   else { health.textContent = 'instruments: live'; health.className = 'pill ok'; }
 
-  addSample({
-    t: Date.now(),
-    stw: s.stwKnots, vmg: s.vmgKnots,
-    twa: s.twaDeg, rudder: s.rudderDeg, cog: s.cogDeg
-  });
+  // A stale heartbeat carries zeros, not readings. Plotting them draws a
+  // boat sitting at 0 kn on a wind angle of 0 degrees, which is a picture of
+  // something that is not happening. The line stops instead.
+  if (!s.stale) {
+    addSample({
+      t: Date.now(),
+      stw: s.stwKnots, vmg: s.vmgKnots,
+      twa: s.twaDeg, rudder: s.rudderDeg, cog: s.cogDeg
+    });
+  }
 
   const inManoeuvre = name === 'InTurn' || name === 'Recovery';
   const wasInManoeuvre = lastState === 'InTurn' || lastState === 'Recovery';
