@@ -43,6 +43,70 @@ against the boat's own pre-manoeuvre speed, not against a number typed into
 the settings — see [Recovery](#recovery) for why. Old settings files are
 harmless; the keys are simply ignored.
 
+## What it needs, and what it does without it
+
+The plugin uses the sensors the boat has. It discovers which paths are
+actually publishing — not which are configured — and runs at the best level
+those support, saying in its status line and on the dashboard which level that
+is.
+
+Two things are decided, and they are not the same.
+
+**The frame** is the reference the cost is measured in: speed through the
+water where there is a log, speed over the ground where there is only a GNSS.
+These are different quantities. Over the ground, a knot of current makes the
+same manoeuvre cost differently on each board, so what gets measured is the
+tide rather than the crew. A metre lost in one frame is therefore never
+compared with a metre lost in the other, and the stored history is keyed by
+it.
+
+**The features** are what else can be said:
+
+| Sensor | What it adds | Without it |
+|---|---|---|
+| GNSS course and speed | finds the manoeuvre, times it, measures the distance lost over the ground | nothing is detected at all |
+| speed through the water | measures the cost through the water, which takes the tide out of the number | the cost is measured over the ground |
+| true wind angle | names the manoeuvre at the instant the sails cross; VMG lost, time in the dead zone, overturn | named from the session's own speeds, or published as an unnamed `Turn` |
+| rudder angle | sees the manoeuvre start a second or two before the course moves | detection starts when the course starts to swing |
+
+A channel counts as present only if it has delivered a plausible sample
+recently. A channel that publishes faithfully and wrongly is not a working
+sensor: the rudder on the boat this was written for carries 9 990 readings
+beyond ±90°, and above half rejects a channel is ignored entirely.
+
+### Naming a manoeuvre with no wind instrument
+
+The obvious idea — look at how deep the speed dip is — does not work. Measured
+against 2026-10-03, tacks dipped to 0.59–0.66 of the speed they went in with
+and gybes to 0.62–0.75. The two overlap completely.
+
+The speed going *in* separates them cleanly, 6.1–7.3 kn on the beats against
+9.2–10.0 on the runs, but those are numbers about one boat in one breeze. So
+it is learned from the session: a manoeuvre entered below the session's median
+settled speed was a beat. When the session has only one mode — a delivery, a
+single long leg — the median means nothing and the manoeuvre is published as
+an unnamed `Turn`. The cost is still measured; only the label is withheld.
+
+On a J/70 with nothing but a RaceBox this named 22 of 26 manoeuvres, and the
+split is clean: the tacks were entered at 4.8–6.0 kn and the gybes at
+6.0–8.1 kn.
+
+### Telling a manoeuvre from an alteration of course
+
+With a wind instrument, the sign change proves the sails crossed, and that is
+the physical event. Without one, a sustained course change is all there is, and
+a boat bearing away round a mark or dodging a ship looks exactly like a gybe:
+replayed over 2026-10-03 with the wind stripped out, the detector reported 49
+manoeuvres where the GNSS course shows 12.
+
+What separates them is that a tack or a gybe stops the boat. Over those same
+detections the real manoeuvres fell to a median 0.66 of the speed they went in
+with, and the false ones to 0.95 — they barely slowed. The test is the mean
+speed over the slowest five seconds, not the single lowest reading: over the
+ground a boat surfing downwind falls into a wave trough several times a
+minute, and one trough inside a hundred-second recovery was enough to make an
+alteration of course look like a gybe.
+
 ## Signal K paths subscribed (input)
 
 | Path | Unit |
@@ -55,8 +119,8 @@ harmless; the keys are simply ignored.
 | `navigation.courseOverGroundTrue` | rad |
 | `navigation.speedOverGround` | m/s |
 
-Every sample is checked against what the channel can physically report before
-it is used; see [Instrument sanity](#instrument-sanity).
+None of them is required. Every sample is checked against what the channel can
+physically report before it is used; see [Instrument sanity](#instrument-sanity).
 
 ## Signal K paths emitted (output)
 
@@ -291,7 +355,7 @@ not repaired: the previous good value stands. The counts are reported in the
 plugin status line, so the crew learns an instrument is lying without reading a
 logfile.
 
-## Testing against the boat
+## Testing against the boats
 
 `tools/replay.js` runs the shipped `index.js` against recorded data. The
 monotonic clock, the 200 ms interval and the subscription manager are replaced;
@@ -303,11 +367,19 @@ npm test                                            # includes the replay suite
 node tools/replay.js index.js <events.jsonl[.gz]> [reference.json]
 ```
 
-`test/fixtures/` holds three manoeuvres cut from Karukera's log of 2026-10-03,
-with the reference times taken from the GNSS course — independent of both
-instruments the detector runs on.
+`test/fixtures/` holds two sets of three manoeuvres. The first is from
+Karukera's log of 2026-10-03, a boat with a log, wind instruments and a rudder
+sensor, with the reference times taken from the GNSS course — independent of
+both instruments the detector runs on. The second is from a J/70 carrying
+nothing but a RaceBox: no wind, no log, no rudder, and the course derived from
+the positions by `tools/racebox-to-events.js`. The same `index.js` runs on
+both.
 
-Measured over six sailing days from the boat's archive, against that reference:
+Over a 2.5-hour J/70 session with that sensor set: 26 manoeuvres reported, 21
+matching the reference and 5 not, a median 9 m lost, and 22 of the 26 named.
+
+Measured over six sailing days from Karukera's archive, against that
+reference:
 
 | | before | after |
 |---|---|---|
@@ -321,6 +393,20 @@ On 2026-10-03, the one day of the six where the compass and the GNSS course
 agree to within 19°, it finds 10 of 12 manoeuvres and reports one that is not
 there. On the days where that spread is 40° to 300° it does much worse, and
 that is a statement about the instruments rather than about the detector.
+
+The same day, with sensors removed one at a time:
+
+| What the boat has | Found | Matching the reference | Wrong |
+|---|---|---|---|
+| everything | 10 | 9 | 1 |
+| no rudder | 11 | 10 | 1 |
+| no wind | 9 | 8 | 1 |
+| GNSS only | 10 | 6 | 4 |
+
+Ignoring the rudder channel finds one more manoeuvre than using it. That is
+not an argument for removing rudder support — the helm genuinely moves before
+the course does — but it is what this boat's rudder channel is worth as it
+stands.
 
 ## Simulation mode
 

@@ -82,8 +82,8 @@ describe('replayed against the boat', () => {
     for (const s of kept) {
       assert.isAbove(s.metersLost, 0, 'a kept manoeuvre costs something');
       assert.isBelow(s.metersLost, 100, 'and not more than a boat length per second');
-      assert.isAbove(s.minStwKnots, 0);
-      assert.isBelow(s.minStwKnots, s.maxStwKnots);
+      assert.isAbove(s.minSpeedKnots, 0);
+      assert.isBelow(s.minSpeedKnots, s.maxSpeedKnots);
     }
   });
 });
@@ -155,5 +155,90 @@ describe('a wobble on a dead run', () => {
     assert.isEmpty(r.summaries,
       'reported ' + JSON.stringify(r.summaries.map((s) => s.type + ' ' + s.metersLost + ' m')) +
       ' for a boat that never changed course');
+  });
+});
+
+describe('a boat with nothing but a GNSS', () => {
+  // A J/70 with a RaceBox taped to the deck: position, speed and an IMU, no
+  // wind, no log, no rudder. The same index.js runs; it measures less and
+  // says so.
+  const FIXTURE = path.join(__dirname, 'fixtures', 'j70-2026-10-24.events.jsonl.gz');
+  const REFERENCE = path.join(__dirname, 'fixtures', 'j70-2026-10-24.manoeuvres.json');
+  let result, scored;
+
+  before(() => {
+    const ref = JSON.parse(fs.readFileSync(REFERENCE, 'utf8')).manoeuvres;
+    result = replay({ pluginPath: PLUGIN, events: readEvents(FIXTURE) });
+    scored = score(result, ref);
+  });
+
+  it('still finds the manoeuvres', () => {
+    assert.strictEqual(scored.matched, 3,
+      'missed: ' + JSON.stringify(scored.missed.map((m) => m.startSec + ' s')));
+    assert.strictEqual(scored.spurious.length, 0);
+  });
+
+  it('measures over the ground and says so', () => {
+    for (const s of result.summaries) {
+      assert.strictEqual(s.frame, 'ground');
+      assert.strictEqual(s.measuredIn, 'speed over the ground');
+      assert.match(s.mode, /over the ground/);
+      assert.match(s.mode, /no wind/);
+      assert.isAbove(s.metersLost, 0);
+    }
+  });
+
+  it('leaves out what it cannot measure rather than reporting zero', () => {
+    // No wind instrument, so there is no VMG, no dead zone and no overturn.
+    // Publishing those as 0 would be a measurement of something that was
+    // never measured.
+    for (const s of result.summaries) {
+      assert.notProperty(s, 'actualVmgDistanceMeters');
+      assert.notProperty(s, 'theoreticalVmgDistanceMeters');
+      assert.notProperty(s, 'timeInDeadZoneSec');
+      assert.notProperty(s, 'maxOverturnTWA');
+    }
+  });
+
+  it('names a manoeuvre from the session, or not at all', () => {
+    for (const s of result.summaries) {
+      if (s.type === 'Turn') {
+        assert.isNull(s.namedBy, 'an unnamed turn must not claim to have been named');
+      } else {
+        assert.oneOf(s.type, ['Tack', 'Gybe']);
+        assert.strictEqual(s.namedBy, 'session speed',
+          'with no wind instrument the only thing that can name it is the session');
+      }
+    }
+  });
+});
+
+describe('what the plugin says it can do', () => {
+  const { createCapability } = require('../lib/capability.js');
+
+  it('measures through the water when there is a log, over the ground otherwise', () => {
+    const c = createCapability();
+    c.saw('navigation.speedOverGround', 1000, true);
+    assert.strictEqual(c.frame(1000), 'ground');
+    c.saw('navigation.speedThroughWater', 1000, true);
+    assert.strictEqual(c.frame(1000), 'water');
+  });
+
+  it('does not count a channel that publishes nonsense as a sensor', () => {
+    // The rudder channel in this boat's archive carries 9 990 readings
+    // beyond plus or minus 90 degrees. A channel can be faithful and wrong.
+    const c = createCapability();
+    for (let i = 0; i < 40; i++) c.saw('steering.rudderAngle', 1000, false);
+    assert.isFalse(c.has('rudder', 1000));
+    const d = createCapability();
+    for (let i = 0; i < 40; i++) d.saw('steering.rudderAngle', 1000, i % 10 !== 0);
+    assert.isTrue(d.has('rudder', 1000), 'the odd bad sample is not a broken instrument');
+  });
+
+  it('forgets a sensor that has stopped talking', () => {
+    const c = createCapability();
+    c.saw('navigation.speedThroughWater', 1000, true);
+    assert.strictEqual(c.frame(2000), 'water');
+    assert.isNull(c.frame(20000));
   });
 });
