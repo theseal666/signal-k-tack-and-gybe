@@ -54,6 +54,36 @@ describe('tack-and-gybe regressions', () => {
   });
 });
 
+describe('the dashboard canvases', () => {
+  const page = fs.readFileSync(require.resolve('../public/index.html'), 'utf8');
+  const fit = page.slice(page.indexOf('function fitCanvas('));
+  const body = fit.slice(0, fit.indexOf('\n}\n'));
+
+  it('never reads back a size it wrote itself', () => {
+    // fitCanvas took the height from the attribute it then overwrote with
+    // height * devicePixelRatio. At a ratio of 1 that is a no-op; Chrome's
+    // page zoom makes it 0.8 or 1.25, and the canvas then shrank to a line
+    // or grew to 4 383 px over ten frames.
+    assert.notInclude(body, "getAttribute('height')");
+    assert.notInclude(body, "getAttribute('width')");
+    assert.notInclude(body, 'c.style.width');
+    assert.notInclude(body, 'c.style.height');
+    assert.include(body, 'getBoundingClientRect()',
+      'the size must come from the layout, not from the canvas attributes');
+  });
+
+  it('gives both canvases a size in the stylesheet', () => {
+    assert.match(page, /#strip\s*\{[^}]*height:\s*\d+px/);
+    assert.match(page, /#vessel\s*\{[^}]*height:\s*\d+px/);
+  });
+
+  it('loads nothing over the network', () => {
+    // Offshore there is no CDN.
+    assert.notMatch(page, /<script[^>]+src=/i);
+    assert.notMatch(page, /<link[^>]+href="https?:/i);
+  });
+});
+
 describe('monotonic clock', () => {
   it('never goes backwards', () => {
     const mono = () => Number(process.hrtime.bigint() / 1000000n);

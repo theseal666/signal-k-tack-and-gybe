@@ -40,14 +40,28 @@
   }
   h2 .note { font-size: 0.75rem; color: var(--dimmer); font-weight: normal; }
   .grid { display: grid; grid-template-columns: 290px 1fr 350px; gap: 15px; max-width: 1650px; margin: 0 auto; }
-  @media (max-width: 1280px) { .grid { grid-template-columns: 1fr; } }
+  /* One column. The numbers come first: the needle is worth a glance, the
+     speed is worth reading, and only one of them is above the fold. */
+  @media (max-width: 1280px) {
+    .grid { grid-template-columns: 1fr; }
+    #panelLive { order: 1; display: flex; flex-direction: column; }
+    #panelStats { order: 2; }
+    #panelChart { order: 3; }
+    #liveBlock { order: 1; }
+    #windBlock { order: 2; margin-top: 14px; }
+    #liveBlock h2 { margin-top: 0; }
+  }
+
   /* min-width:0 so a grid column may shrink below the intrinsic width of the
      canvas inside it; without it the 900 px strip chart forced the whole page
      wider than the window and pushed the live values off the right edge. */
   .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 15px; min-width: 0; }
   .row { display: flex; justify-content: space-between; gap: 10px; padding: 6px 0; border-bottom: 1px dashed var(--line); font-size: 0.9rem; }
   .row:last-child { border-bottom: none; }
-  .row .v { font-weight: 600; font-variant-numeric: tabular-nums; }
+  /* A value never wraps — "16.2 m" split over two lines is unreadable at a
+     glance, which is the only way this gets read. The label wraps instead. */
+  .row .v { font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .row > span:first-child { min-width: 0; }
   .badge { display: inline-block; padding: 6px 14px; border-radius: 20px; font-weight: 700; text-align: center; min-width: 104px; }
   .state-Straight { background: #1e293b; color: #94a3b8; }
   .state-Pending  { background: #3b2800; color: #fcd34d; }
@@ -69,13 +83,51 @@
   .banner.show { display: block; }
   .banner.excluded { background: #3b2800; color: #fcd34d; border: 1px solid #78350f; }
   .muted { color: var(--dimmer); font-size: 0.78rem; line-height: 1.35; }
-  canvas { display: block; max-width: 100%; }
+  /* The canvases are sized here, in CSS, and nowhere else. The drawing code
+     measures what the layout gave them and sets the bitmap to match; it must
+     never write back a size, or the next measurement reads its own output.
+     See fitCanvas(). */
+  canvas { display: block; }
+  #strip { width: 100%; height: 470px; }
+  #vessel { width: 240px; height: 240px; margin: 0 auto;
+            background: var(--inset); border-radius: 8px; }
+  #liveBlock h2 { margin-top: 16px; }
+  /* A phone, in a cockpit, one-handed and probably wet. The numbers are what
+     gets read; the chart is what gets glanced at. So on a narrow screen the
+     live figures and the last manoeuvre come first and the strip chart goes
+     below them, the values grow, and everything that was there to fill a
+     1650 px desktop gets out of the way. */
+  @media (max-width: 760px) {
+    body { padding: 10px; }
+    h1 { font-size: 1.2rem; }
+    header { gap: 8px; margin-bottom: 10px; }
+    .grid { gap: 10px; }
+    .panel { padding: 12px; border-radius: 10px; }
+    #strip { height: 320px; }
+    #vessel { width: 150px; height: 150px; }
+    .row { padding: 9px 0; font-size: 0.95rem; }
+    .row .v { font-size: 1.1rem; }
+    .badge { min-width: 0; padding: 7px 16px; font-size: 1rem; }
+    .pill { font-size: 0.8rem; }
+    .two { grid-template-columns: 1fr; }
+    .box { max-height: none !important; }
+    table { font-size: 0.9rem; }
+    td, th { padding: 7px 0; }
+    .key { font-size: 0.72rem; gap: 8px; }
+  }
+
+  /* Narrow enough that the wind needle is better off full width. */
+  @media (max-width: 420px) {
+    h2 { font-size: 0.98rem; }
+    h2 .note { display: block; margin-top: 2px; }
+    .row { font-size: 0.9rem; }
+  }
 </style>
 </head>
 <body>
 
 <header>
-  <h1>MAT 12.20 — tack &amp; gybe</h1>
+  <h1>Tack &amp; gybe</h1>
   <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
     <div id="state" class="badge state-Straight">Straight</div>
     <div id="health" class="pill">instruments: waiting</div>
@@ -85,10 +137,13 @@
 
 <div class="grid">
 
-  <div class="panel">
-    <h2>Apparent wind <span class="note">from the masthead</span></h2>
-    <canvas id="vessel" width="240" height="240" style="margin:0 auto; background:var(--inset); border-radius:8px;"></canvas>
-    <h2 style="margin-top:16px;">Live</h2>
+  <div class="panel" id="panelLive">
+    <div id="windBlock">
+      <h2>Apparent wind <span class="note">from the masthead</span></h2>
+      <canvas id="vessel" width="240" height="240"></canvas>
+    </div>
+    <div id="liveBlock">
+    <h2>Live</h2>
     <div class="row"><span>Speed through water</span><span class="v" id="vStw" style="color:var(--stw)">—</span></div>
     <div class="row"><span>VMG</span><span class="v" id="vVmg" style="color:var(--vmg)">—</span></div>
     <div class="row"><span>Speed over ground</span><span class="v" id="vSog">—</span></div>
@@ -99,9 +154,10 @@
     <div class="row"><span>Turned, last 14 s</span><span class="v" id="vTurn">—</span></div>
     <div class="row"><span>Tack</span><span class="v" id="vTack">—</span></div>
     <div class="row"><span>Lost so far</span><span class="v" id="vLost" style="color:var(--bad)">—</span></div>
+    </div>
   </div>
 
-  <div class="panel">
+  <div class="panel" id="panelChart">
     <h2>Last two minutes <span class="note">time runs left to right; the shaded band is a manoeuvre</span></h2>
     <canvas id="strip" width="900" height="470"></canvas>
     <div class="key">
@@ -113,7 +169,7 @@
     </div>
   </div>
 
-  <div class="panel">
+  <div class="panel" id="panelStats">
     <h2>Last manoeuvre</h2>
     <div id="exclBanner" class="banner excluded"></div>
     <div class="box">
@@ -194,7 +250,7 @@ const PANES = [
     series: [['stw', '--stw'], ['vmg', '--vmg']] },
   // Fixed +-180 made a tack through 75 degrees a wiggle two pixels high.
   // The pane follows the data instead, never tighter than +-45.
-  { h: 0.33, unit: '° wind / helm', symmetric: true, pad: 8, minSpan: 90,
+  { h: 0.33, unit: '° wind, helm', symmetric: true, pad: 8, minSpan: 90,
     series: [['twa', '--twa'], ['rudder', '--rudder']] },
   // Course is drawn relative to where the boat is pointing NOW and unwrapped,
   // so a tack is a clean 80-degree step instead of a line that falls off one
@@ -214,14 +270,27 @@ function niceStep(raw) {
   return (norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 5 ? 5 : 10) * mag;
 }
 
+// Match the bitmap to the size the layout has already given the element.
+//
+// This used to take the height from the canvas's own height attribute — the
+// same attribute it then overwrote with height * devicePixelRatio. On a
+// display where that ratio is exactly 1 the write is a no-op and nothing
+// shows. It is not 1 when the page is zoomed: Chrome's zoom sets it to 0.8,
+// 0.75, 1.25 and so on, and every redraw then multiplied the canvas by that
+// factor again. Measured on the boat's own dashboard at 0.8, the strip chart
+// went 470, 376, 301, 241, 193, 154, 123, 98, 78, 50 pixels tall and kept
+// going, and the wind needle shrank with it — the graph got smaller and
+// smaller until it was a line, and the boat went with it. At 1.25 it ran the
+// other way and was 4 383 px tall after ten frames.
+//
+// So: read from the layout box, write only the bitmap, never write a style.
 function fitCanvas(c) {
   const dpr = window.devicePixelRatio || 1;
-  const w = c.parentElement.clientWidth;
-  const h = Number(c.getAttribute('height'));
-  if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) {
-    c.width = Math.round(w * dpr); c.height = Math.round(h * dpr);
-    c.style.width = w + 'px'; c.style.height = h + 'px';
-  }
+  const box = c.getBoundingClientRect();
+  const w = Math.max(1, Math.round(box.width));
+  const h = Math.max(1, Math.round(box.height));
+  const bw = Math.round(w * dpr), bh = Math.round(h * dpr);
+  if (c.width !== bw || c.height !== bh) { c.width = bw; c.height = bh; }
   return { dpr, w, h };
 }
 
@@ -230,7 +299,7 @@ function drawStrip() {
   sctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   sctx.clearRect(0, 0, w, h);
 
-  const padL = 38, padR = 46, padT = 8, padB = 18;
+  const padL = 36, padR = 12, padT = 8, padB = 22;
   const now = samples.length ? samples[samples.length - 1].t : Date.now();
   const t0 = now - WINDOW_SEC * 1000;
   const x = (t) => padL + (t - t0) / (WINDOW_SEC * 1000) * (w - padL - padR);
@@ -249,6 +318,7 @@ function drawStrip() {
 
   let top = padT;
   const avail = h - padT - padB;
+  let paneIndex = 0;
   for (const pane of PANES) {
     const ph = avail * pane.h;
     const valueOf = (s, key) => pane.compass ? relCourse(s[key]) : s[key];
@@ -294,16 +364,22 @@ function drawStrip() {
     sctx.textAlign = 'right'; sctx.textBaseline = 'middle';
     for (const tick of ticks) {
       const yy = Math.round(y(tick)) + 0.5;
+      // Panes meet edge to edge, so the top tick of one lands on the bottom
+      // tick of the one above and the two labels print over each other.
+      const onSharedEdge = paneIndex > 0 && yy - top < 6;
       sctx.globalAlpha = tick === 0 && lo < 0 ? 0.9 : 0.4;
       sctx.beginPath(); sctx.moveTo(padL, yy); sctx.lineTo(w - padR, yy); sctx.stroke();
       sctx.globalAlpha = 1;
+      if (onSharedEdge) continue;
       const label = pane.compass && lastCog !== null
         ? String(Math.round(((lastCog + tick) % 360 + 360) % 360))
         : String(Math.round(tick * 10) / 10);
       sctx.fillText(label, padL - 6, yy);
     }
     sctx.textAlign = 'left';
-    sctx.fillText(pane.unit, w - padR + 6, top + 8);
+    sctx.globalAlpha = 0.75;
+    sctx.fillText(pane.unit, padL + 5, top + 7);
+    sctx.globalAlpha = 1;
 
     // the series
     for (const [key, colour] of pane.series) {
@@ -319,17 +395,19 @@ function drawStrip() {
       sctx.stroke();
     }
     top += ph;
+    paneIndex++;
   }
 
   // the time axis
   sctx.strokeStyle = css('--line'); sctx.fillStyle = css('--dimmer');
-  sctx.textAlign = 'center'; sctx.textBaseline = 'top';
+  sctx.textBaseline = 'top';
   for (let s = 0; s <= WINDOW_SEC; s += 30) {
     const px = Math.round(x(now - s * 1000)) + 0.5;
     sctx.globalAlpha = 0.45;
     sctx.beginPath(); sctx.moveTo(px, padT); sctx.lineTo(px, h - padB); sctx.stroke();
     sctx.globalAlpha = 1;
-    sctx.fillText(s === 0 ? 'now' : '−' + s + ' s', px, h - padB + 3);
+    sctx.textAlign = s === WINDOW_SEC ? 'left' : (s === 0 ? 'right' : 'center');
+    sctx.fillText(s === 0 ? 'now' : '−' + s + ' s', px, h - padB + 4);
   }
 }
 
@@ -389,6 +467,10 @@ function render() {
   requestAnimationFrame(render);
 }
 window.addEventListener('resize', () => { dirty = true; });
+if (window.ResizeObserver) {
+  const ro = new ResizeObserver(() => { dirty = true; });
+  ro.observe(strip); ro.observe(vessel);
+}
 
 // ── the connection ────────────────────────────────────────────────────────
 // Signal K on this boat restarts often — 22 times in one day in October,
@@ -483,11 +565,16 @@ function onState(s) {
   if (s.stale) { health.textContent = 'instruments: no data'; health.className = 'pill bad'; }
   else { health.textContent = 'instruments: live'; health.className = 'pill ok'; }
 
-  addSample({
-    t: Date.now(),
-    stw: s.stwKnots, vmg: s.vmgKnots,
-    twa: s.twaDeg, rudder: s.rudderDeg, cog: s.cogDeg
-  });
+  // A stale heartbeat carries zeros, not readings. Plotting them draws a
+  // boat sitting at 0 kn on a wind angle of 0 degrees, which is a picture of
+  // something that is not happening. The line stops instead.
+  if (!s.stale) {
+    addSample({
+      t: Date.now(),
+      stw: s.stwKnots, vmg: s.vmgKnots,
+      twa: s.twaDeg, rudder: s.rudderDeg, cog: s.cogDeg
+    });
+  }
 
   const inManoeuvre = name === 'InTurn' || name === 'Recovery';
   const wasInManoeuvre = lastState === 'InTurn' || lastState === 'Recovery';
