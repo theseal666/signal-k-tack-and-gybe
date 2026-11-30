@@ -31,8 +31,13 @@ describe('tack-and-gybe regressions', () => {
     const entry = pendingBlock.slice(0, pendingBlock.indexOf('Pending → InTurn'));
     assert.notInclude(entry, 'snapshotEntrySTW =',
       'the baseline must not be captured on entry to Pending');
+    // Bounded by the block itself rather than by a character count: the
+    // course gate was later added between the two, which pushed
+    // beginManoeuvre past a fixed 600-character window without changing
+    // anything this guard is about.
     const confirm = src.slice(src.indexOf('const confirmTack'));
-    assert.include(confirm.slice(0, 600), 'beginManoeuvre(now)',
+    const block = confirm.slice(0, confirm.indexOf('timeInPending > 10.0'));
+    assert.include(block, 'beginManoeuvre(now)',
       'the baseline must be captured when the manoeuvre is confirmed');
   });
 

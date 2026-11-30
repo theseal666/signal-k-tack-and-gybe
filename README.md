@@ -34,10 +34,14 @@ npm install https://github.com/theseal666/signal-k-tack-and-gybe.git
 
 | Option | Default | Description |
 |---|---|---|
-| `upwindTargetKnots` | 7.5 | Target STW upwind. Tack recovery ends when STW ≥ this × threshold. |
-| `downwindTargetKnots` | 9.0 | Target STW downwind. Gybe recovery ends when STW ≥ this × threshold. |
-| `recoveryThreshold` | 95 | % of target speed that counts as recovered. |
+| `recoveryThreshold` | 95 | % of the speed the boat held **before** the manoeuvre that counts as recovered, sustained for 2 s. |
+| `entryRudderDeg` | 5 | Rudder deflection that opens the candidate state. Deliberately loose. |
 | `simulate` | false | Play back a synthetic 46 s tack+gybe loop. Disable before sailing. |
+
+`upwindTargetKnots` and `downwindTargetKnots` are gone. Recovery is measured
+against the boat's own pre-manoeuvre speed, not against a number typed into
+the settings — see [Recovery](#recovery) for why. Old settings files are
+harmless; the keys are simply ignored.
 
 ## Signal K paths subscribed (input)
 
@@ -48,12 +52,17 @@ npm install https://github.com/theseal666/signal-k-tack-and-gybe.git
 | `environment.wind.angleApparent` | rad |
 | `steering.rudderAngle` | rad |
 | `environment.wind.speedTrue` | m/s |
+| `navigation.courseOverGroundTrue` | rad |
+| `navigation.speedOverGround` | m/s |
+
+Every sample is checked against what the channel can physically report before
+it is used; see [Instrument sanity](#instrument-sanity).
 
 ## Signal K paths emitted (output)
 
 | Path | Type | Description |
 |---|---|---|
-| `performance.maneuver.state` | object | Live telemetry at 5 Hz — state, STW, TWA, VMG, rudder angle, COG (sim), metres lost so far |
+| `performance.maneuver.state` | object | Live telemetry at 5 Hz — state, STW, SOG, TWA, AWA, VMG, rudder angle, COG, course change over the last 14 s, metres lost so far |
 | `performance.maneuver.lastSummary` | object | Full summary when a manoeuvre closes |
 | `performance.maneuver.database` | object | Persistent tack + gybe averages and leaderboards |
 
@@ -173,11 +182,29 @@ The plugin serves a live dashboard at:
 http://<signalk-host>/plugins/signalk-tack-and-gybe/
 ```
 
-**Left panel** — vessel orientation (AWA compass), live telemetry (STW, VMG, TWA, rudder, metres lost)
+**Left panel** — the apparent wind needle, and the live numbers: speed through
+the water, VMG, speed over ground, true and apparent wind angle, rudder,
+course, how far the boat has turned in the last 14 s, which tack, metres lost
+so far.
 
-**Centre panel** — timeline chart: STW, VMG, TWA, rudder angle, COG — with a highlight box around each manoeuvre
+**Centre panel** — two minutes of history on a real time axis, in three panes:
+speed, wind angle and helm, and course. Each pane scales itself to its data, so
+a 75° tack is a step across the pane rather than a two-pixel wiggle. The course
+pane is drawn relative to where the boat points now and unwrapped, so a
+manoeuvre is a clean step instead of a line falling off one edge; the tick
+labels are still real bearings. Manoeuvres are shaded.
 
-**Right panel** — last manoeuvre analysis card; separate Tack and Gybe stat panels (count, avg metres lost, avg recovery time, avg min speed); separate Top-10 leaderboards for tacks and gybes
+**Right panel** — the last manoeuvre, with a banner when it has been kept out of
+the leaderboard and why; the unbiased cost alongside the old rectified one;
+counts of kept and set-aside manoeuvres; and the two leaderboards.
+
+The page loads no external scripts. It used to pull Chart.js and an annotation
+plugin from a CDN, which meant that offshore — where this is wanted most — it
+drew an empty box. The strip chart is about ninety lines of canvas.
+
+It also reconnects. Signal K on this boat restarted 22 times in one day in
+October, every one an out-of-memory abort; the old page printed `WS: closed`
+and stayed dead for the rest of the race.
 
 ## Detection logic
 
@@ -185,21 +212,115 @@ http://<signalk-host>/plugins/signalk-tack-and-gybe/
 
 | Phase | Trigger |
 |---|---|
-| Pending | `\|TWA\| < 40°` AND rudder > 5° |
-| InTurn | TWA sign-changes AND `\|TWA\| < 20°` at crossing |
+| Pending | `\|TWA\| < 40°` AND rudder > `entryRudderDeg` |
+| InTurn | TWA sign-changes AND `\|TWA\| < 20°` at crossing **AND the course gate is open** |
 | Recovery | `\|TWA\| > 15°` AND `< 90°` after 500 ms gate |
-| Done | STW ≥ `upwindTargetKnots × threshold` |
+| Done | STW back at `recoveryThreshold` % of the pre-manoeuvre speed for 2 s, **and** the course has changed by ≥ 40° |
 
 ### Gybe
 
 | Phase | Trigger |
 |---|---|
-| Pending | `\|TWA\| > 110°` AND rudder > 5° |
-| InTurn | TWA sign-changes AND `\|TWA\| > 150°` at crossing |
+| Pending | `\|TWA\| > 110°` AND rudder > `entryRudderDeg` |
+| InTurn | TWA sign-changes AND `\|TWA\| > 150°` at crossing **AND the course gate is open** |
 | Recovery | `\|TWA\| < 170°` after 500 ms gate |
-| Done | STW ≥ `downwindTargetKnots × threshold` |
+| Done | as for a tack |
 
-The TWA sign-change at ±180° (gybe through dead run) is handled by the `normalizeRadians()` helper that maps TWA to (−π, π] — a sweep from +179° to −179° registers as a sign change naturally.
+A manoeuvre that has not completed within 300 s is abandoned and published as
+nothing. It used to run forever: the duration backstop was only checked on the
+way out through the speed threshold, so a manoeuvre whose speed never came
+back never ended.
+
+### The course gate
+
+A tack or a gybe turns the boat. That is the one part of a manoeuvre that is
+not a matter of opinion, and the GNSS course is the only channel on this boat
+that reports it with neither the compass nor the wind instrument in the path.
+
+So the detector asks two things of the course, in addition to the wind angle:
+
+* **at confirmation** — the course must already have swung ≥ 25° inside the
+  last 14 s, so the boat is demonstrably turning;
+* **at completion** — the course the boat holds afterwards must differ by
+  ≥ 40° from the course it held *before* the manoeuvre. Not from the course at
+  confirmation: confirmation happens at the wind-angle crossing, which is the
+  middle of the turn.
+
+Without it, running square the true wind angle sits near 180° and its sign
+flips on every wave; each flip satisfied "sign change and `|TWA| > 150`". On
+2026-09-06 that produced 34 manoeuvres where the GNSS course shows 2.
+
+If no course is being published the gate opens and the old wind-only behaviour
+stands.
+
+### Recovery
+
+Recovered means back at the speed the boat actually had before the manoeuvre,
+for two seconds — not back at a number in the settings.
+
+A fixed target cannot be right in both 6 and 16 knots of wind, and whenever the
+boat sails faster than it, every manoeuvre measures as free. Against
+2026-10-03, with a 9.0 kn downwind target at 90%, all five gybes of the day
+closed in 1 to 8.6 s having lost −0.3 to 1.2 m, because the boat was already
+doing 8 to 12 kn when the gybe began. The same five, measured against the speed
+they started from, take 10 to 19 s and cost 7 to 17 m.
+
+The limitation this introduces is stated rather than hidden: a long recovery is
+as consistent with the breeze easing afterwards as with a bad manoeuvre.
+Anything over 60 s is published and kept out of the averages and the
+leaderboard.
+
+## Instrument sanity
+
+Over 2026-07-09 to 2026-11-30 the boat's own archive — 91.4 M rows — holds, in
+the five channels this plugin reads:
+
+| Channel | Implausible samples | Worst |
+|---|---|---|
+| `navigation.speedThroughWater` | 10 outside 0–20 kn | 5.9 × 10²⁸ m/s, and three at −44 kn |
+| `environment.wind.angleApparent` | 215 outside ±π | 22.2 rad |
+| `steering.rudderAngle` | 9 990 beyond ±90° | −7.5 rad |
+
+Not one of those is caught by `Number.isFinite`, which was the only check.
+Worse, the angle normaliser ran first and folded an out-of-range apparent wind
+angle back into ±π, handing the detector a believable value — and a believable
+one can manufacture the sign change that confirms a manoeuvre.
+
+A sample outside what its channel can physically report is now **discarded**,
+not repaired: the previous good value stands. The counts are reported in the
+plugin status line, so the crew learns an instrument is lying without reading a
+logfile.
+
+## Testing against the boat
+
+`tools/replay.js` runs the shipped `index.js` against recorded data. The
+monotonic clock, the 200 ms interval and the subscription manager are replaced;
+nothing else is. A detector tested only against its own simulation mode passes
+against its own assumptions, which is how the defects above survived a season.
+
+```bash
+npm test                                            # includes the replay suite
+node tools/replay.js index.js <events.jsonl[.gz]> [reference.json]
+```
+
+`test/fixtures/` holds three manoeuvres cut from Karukera's log of 2026-10-03,
+with the reference times taken from the GNSS course — independent of both
+instruments the detector runs on.
+
+Measured over six sailing days from the boat's archive, against that reference:
+
+| | before | after |
+|---|---|---|
+| manoeuvres found | 16 | 24 |
+| matching the reference | 12 | 13 |
+| longest single unbroken `Recovery` | 16.6 h | 2 min |
+| share of 2026-10-03 spent in `Recovery` | 50.7% | 2.0% |
+| median measured gybe, 2026-10-03 | 1.0 s / 1.0 m | 16.0 s / 12.6 m |
+
+On 2026-10-03, the one day of the six where the compass and the GNSS course
+agree to within 19°, it finds 10 of 12 manoeuvres and reports one that is not
+there. On the days where that spread is 40° to 300° it does much worse, and
+that is a statement about the instruments rather than about the detector.
 
 ## Simulation mode
 
